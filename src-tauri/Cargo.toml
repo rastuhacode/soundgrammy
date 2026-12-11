@@ -76,6 +76,8 @@ android-native-keyring-store = "=1.0.0"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 keepawake = "=0.6.1"
+# Debug builds swap in a file-backed store (see src/dev_keyring.rs).
+keyring-core = "1.0.0"
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["test-util"] }
