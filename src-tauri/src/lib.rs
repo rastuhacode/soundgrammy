@@ -14,6 +14,8 @@ mod cache;
 mod commands;
 mod config;
 mod db;
+#[cfg(all(debug_assertions, desktop))]
+mod dev_keyring;
 mod error;
 mod export;
 mod lastfm;
@@ -73,6 +75,9 @@ pub fn run() {
             let cache_dir = handle.path().app_cache_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             std::fs::create_dir_all(&cache_dir)?;
+
+            #[cfg(all(debug_assertions, desktop))]
+            dev_keyring::initialize_store(session::credential_namespace(), &data_dir)?;
 
             #[cfg(target_os = "android")]
             session::repair_android_restored_session(&data_dir)?;

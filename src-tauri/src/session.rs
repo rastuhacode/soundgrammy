@@ -16,10 +16,12 @@ use base64::Engine;
 use ferogram::session_backend::PersistedSession;
 use ferogram::SessionBackend;
 
-#[cfg(not(target_os = "android"))]
-use keyring as credential_store;
-#[cfg(target_os = "android")]
-use keyring_core as credential_store;
+// `keyring` rejects every entry when the OS store is unavailable, even after a
+// replacement store is installed. Builds that install their own store bypass it.
+#[cfg(not(any(target_os = "android", all(debug_assertions, desktop))))]
+pub(crate) use keyring as credential_store;
+#[cfg(any(target_os = "android", all(debug_assertions, desktop)))]
+pub(crate) use keyring_core as credential_store;
 
 use crate::error::{AppError, AppResult};
 
