@@ -600,8 +600,12 @@ mod ordering_tests {
         next.revision = 13;
         state.current.as_mut().unwrap().sampled_at -= Duration::from_secs(2);
         assert!(state.accept(next.clone(), false));
-        state.close();
+        // Sleep inhibition follows this flag, so it must never be coalesced away.
         next.revision = 14;
+        next.background_active = !next.background_active;
+        assert!(state.accept(next.clone(), false));
+        state.close();
+        next.revision = 15;
         assert!(!state.accept(next, true));
         assert!(state.current.is_none());
     }

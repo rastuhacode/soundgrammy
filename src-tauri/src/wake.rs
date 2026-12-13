@@ -5,10 +5,15 @@
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod platform {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::{mpsc, Mutex};
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     use crate::error::{AppError, AppResult};
+
+    /// Delay between attempts while a wanted hold could not be acquired.
+    const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
     enum WakeRequest {
         Fullscreen {
@@ -93,7 +98,7 @@ mod platform {
         }
 
         /// Keeps the system out of idle sleep while playback is active or
-        /// buffering. Never blocks the caller; failures are logged by the worker.
+        /// buffering. Never blocks the caller; the worker logs and retries failures.
         pub fn set_playback(&self, active: bool) {
             let mut current = self.playback.lock().unwrap_or_else(|p| p.into_inner());
             if *current == active {
@@ -102,8 +107,9 @@ mod platform {
             let Some(requests) = self.requests.as_ref() else {
                 return;
             };
-            if requests.send(WakeRequest::Playback { active }).is_ok() {
-                *current = active;
+            *current = active;
+            if requests.send(WakeRequest::Playback { active }).is_err() {
+                tracing::warn!("wake worker stopped unexpectedly");
             }
         }
     }
@@ -122,42 +128,109 @@ mod platform {
     }
 
     fn run_worker(receiver: mpsc::Receiver<WakeRequest>) {
-        let mut lease: Option<(Hold, keepawake::KeepAwake)> = None;
-        let mut fullscreen = false;
-        let mut playback = false;
-        while let Ok(request) = receiver.recv() {
+        let mut worker = Worker::new(create_lease);
+        loop {
+            let request = if worker.needs_retry() {
+                match receiver.recv_timeout(RETRY_INTERVAL) {
+                    Ok(request) => request,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(error) = worker.update_lease() {
+                            tracing::warn!(%error, "Sleep inhibition still unavailable");
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match receiver.recv() {
+                    Ok(request) => request,
+                    Err(_) => break,
+                }
+            };
             match request {
                 WakeRequest::Fullscreen { enabled, response } => {
-                    fullscreen = enabled;
-                    let result = update_lease(&mut lease, Hold::desired(fullscreen, playback));
-                    let _ = response.send(result);
+                    worker.fullscreen = enabled;
+                    let _ = response.send(worker.update_lease());
                 }
                 WakeRequest::Playback { active } => {
-                    playback = active;
-                    if let Err(error) =
-                        update_lease(&mut lease, Hold::desired(fullscreen, playback))
-                    {
+                    worker.playback = active;
+                    if let Err(error) = worker.update_lease() {
                         tracing::warn!(%error, "Playback sleep inhibition unavailable");
                     }
                 }
             }
         }
+        worker.release();
     }
 
-    fn update_lease(
-        lease: &mut Option<(Hold, keepawake::KeepAwake)>,
-        next: Option<Hold>,
-    ) -> Result<(), String> {
-        if lease.as_ref().map(|(hold, _)| *hold) == next {
-            return Ok(());
+    /// Wake reasons and the lease they currently justify. Generic over the
+    /// native lease so failure handling can be tested without an OS service.
+    struct Worker<L, F> {
+        create: F,
+        lease: Option<(Hold, L)>,
+        fullscreen: bool,
+        playback: bool,
+    }
+
+    impl<L, F: FnMut(Hold) -> Result<L, String>> Worker<L, F> {
+        fn new(create: F) -> Self {
+            Self {
+                create,
+                lease: None,
+                fullscreen: false,
+                playback: false,
+            }
         }
-        // Release first: on Windows, dropping a lease restores the thread state
-        // captured when it was created, which would clear a newer lease.
-        lease.take();
-        let Some(hold) = next else {
-            return Ok(());
-        };
-        let awake = keepawake::Builder::default()
+
+        /// A hold is wanted but none could be acquired.
+        fn needs_retry(&self) -> bool {
+            self.lease.is_none() && Hold::desired(self.fullscreen, self.playback).is_some()
+        }
+
+        fn update_lease(&mut self) -> Result<(), String> {
+            let next = Hold::desired(self.fullscreen, self.playback);
+            if self.lease.as_ref().map(|(hold, _)| *hold) == next {
+                return Ok(());
+            }
+            // Release first: on Windows, dropping a lease restores the thread state
+            // captured when it was created, which would clear a newer lease.
+            self.release();
+            let Some(hold) = next else {
+                return Ok(());
+            };
+            match (self.create)(hold) {
+                Ok(lease) => {
+                    self.lease = Some((hold, lease));
+                    Ok(())
+                }
+                Err(error) => {
+                    // Losing the display hold must not also let playback sleep.
+                    if hold == Hold::Display && self.playback {
+                        match (self.create)(Hold::System) {
+                            Ok(lease) => self.lease = Some((Hold::System, lease)),
+                            Err(error) => {
+                                tracing::warn!(%error, "Playback sleep inhibition unavailable");
+                            }
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        }
+
+        /// keepawake unwraps the D-Bus release call on Linux. Contain that panic
+        /// so a vanished screen saver service cannot stop this worker.
+        fn release(&mut self) {
+            if let Some((_, lease)) = self.lease.take() {
+                if catch_unwind(AssertUnwindSafe(|| drop(lease))).is_err() {
+                    tracing::warn!("Releasing sleep inhibition failed");
+                }
+            }
+        }
+    }
+
+    fn create_lease(hold: Hold) -> Result<keepawake::KeepAwake, String> {
+        keepawake::Builder::default()
             .display(hold == Hold::Display)
             .idle(true)
             .sleep(false)
@@ -165,9 +238,7 @@ mod platform {
             .app_name("SoundGrammy")
             .app_reverse_domain("com.soundgrammy.app")
             .create()
-            .map_err(|error| format!("failed to keep the system awake: {error}"))?;
-        *lease = Some((hold, awake));
-        Ok(())
+            .map_err(|error| format!("failed to keep the system awake: {error}"))
     }
 
     #[cfg(test)]
@@ -188,6 +259,85 @@ mod platform {
             assert_eq!(Hold::desired(false, true), Some(Hold::System));
             assert_eq!(Hold::desired(true, false), Some(Hold::Display));
             assert_eq!(Hold::desired(true, true), Some(Hold::Display));
+        }
+
+        fn held<L, F>(worker: &Worker<L, F>) -> Option<Hold> {
+            worker.lease.as_ref().map(|(hold, _)| *hold)
+        }
+
+        #[test]
+        fn lease_follows_fullscreen_and_playback() {
+            let mut worker = Worker::new(|_| Ok(()));
+            for (fullscreen, playback, expected) in [
+                (false, true, Some(Hold::System)),
+                (true, true, Some(Hold::Display)),
+                (false, true, Some(Hold::System)),
+                (true, false, Some(Hold::Display)),
+                (false, false, None),
+            ] {
+                worker.fullscreen = fullscreen;
+                worker.playback = playback;
+                worker.update_lease().unwrap();
+                assert_eq!(held(&worker), expected);
+                assert!(!worker.needs_retry());
+            }
+        }
+
+        #[test]
+        fn failed_display_hold_still_protects_playback() {
+            let mut worker = Worker::new(|hold| match hold {
+                Hold::Display => Err("no screen saver service".into()),
+                Hold::System => Ok(()),
+            });
+            worker.playback = true;
+            worker.update_lease().unwrap();
+
+            worker.fullscreen = true;
+            assert!(worker.update_lease().is_err());
+            assert_eq!(held(&worker), Some(Hold::System));
+
+            worker.playback = false;
+            assert!(worker.update_lease().is_err());
+            assert_eq!(held(&worker), None);
+        }
+
+        #[test]
+        fn failed_playback_hold_is_retried_until_acquired() {
+            let available = std::cell::Cell::new(false);
+            let mut worker = Worker::new(|_| {
+                if available.get() {
+                    Ok(())
+                } else {
+                    Err("unavailable".into())
+                }
+            });
+            assert!(!worker.needs_retry());
+            worker.playback = true;
+            assert!(worker.update_lease().is_err());
+            assert!(worker.needs_retry());
+
+            available.set(true);
+            worker.update_lease().unwrap();
+            assert_eq!(held(&worker), Some(Hold::System));
+            assert!(!worker.needs_retry());
+        }
+
+        #[test]
+        fn panicking_release_does_not_stop_the_worker() {
+            struct PanicsOnDrop(bool);
+            impl Drop for PanicsOnDrop {
+                fn drop(&mut self) {
+                    assert!(!self.0, "release failed");
+                }
+            }
+            let mut worker = Worker::new(|hold| Ok(PanicsOnDrop(hold == Hold::Display)));
+            worker.fullscreen = true;
+            worker.playback = true;
+            worker.update_lease().unwrap();
+
+            worker.fullscreen = false;
+            worker.update_lease().unwrap();
+            assert_eq!(held(&worker), Some(Hold::System));
         }
     }
 }
