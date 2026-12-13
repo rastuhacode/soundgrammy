@@ -6,7 +6,7 @@ import { api } from '@/lib/api'
 import { RESTING_ZONES, type ZoneColor, type ZoneFrame } from '@/lib/color-zones'
 import { useFullscreenStore } from '@/stores/fullscreen-store'
 import type { BounceProfileResponse } from '@/types'
-import { useArtworkBounce } from './use-artwork-bounce'
+import { useArtworkBounce, type BounceStatus } from './use-artwork-bounce'
 
 vi.mock('@/lib/api', () => ({ api: { getTrackBounceProfile: vi.fn() } }))
 const painted = vi.hoisted(() => ({ frame: null as ZoneFrame | null, colors: [] as ZoneColor[] }))
@@ -27,6 +27,7 @@ let nextFrame: number
 let reduced: boolean
 
 const COLORS: ZoneColor[] = []
+let status: BounceStatus
 
 function Harness({ trackId = 1, currentTime = 0, playing = true, zoneColors = COLORS }: { trackId?: number, currentTime?: number, playing?: boolean, zoneColors?: ZoneColor[] }) {
   const elementRef = useRef<HTMLDivElement>(null)
@@ -39,7 +40,10 @@ function Harness({ trackId = 1, currentTime = 0, playing = true, zoneColors = CO
     container.append(artwork)
     return () => artwork.remove()
   }, [])
-  useArtworkBounce({ trackId, currentTime, isActuallyPlaying: playing, elementRef, zonesRef, zoneLightRef, zoneColors })
+  const current = useArtworkBounce({ trackId, currentTime, isActuallyPlaying: playing, elementRef, zonesRef, zoneLightRef, zoneColors })
+  useEffect(() => {
+    status = current
+  }, [current])
   return null
 }
 
@@ -161,6 +165,66 @@ describe('fullscreen dynamic lifecycle', () => {
     expect(frames.size).toBe(0)
   })
 
+  describe('while a track is being analyzed', () => {
+    let finish!: (response: BounceProfileResponse) => void
+    beforeEach(() => {
+      vi.mocked(api.getTrackBounceProfile).mockReturnValue(new Promise(done => (finish = done)))
+    })
+    const everyZoneLitWithin = (milliseconds: number) => {
+      const lit = new Set<number>()
+      for (let elapsed = 0; elapsed < milliseconds; elapsed += 64) {
+        advance(64)
+        for (const zone of [0, 1, 2, 3, 4]) if (glow(zone) > 0.4) lit.add(zone)
+      }
+      return lit.size === 5
+    }
+
+    it('sends a wave through every zone, even before playback starts', async () => {
+      await mount({ playing: false })
+      expect(status).toBe('preparing')
+      advance(2000)
+      expect(everyZoneLitWithin(4000)).toBe(true)
+      expect(scale()).toBeLessThan(1.031)
+    })
+
+    it('hands over to the real motion without a jump', async () => {
+      await mount()
+      advance(4000)
+      const path = [scale()]
+      await act(async () => finish(ready([{ timeMs: 9000, band: 0 }])))
+      expect(status).toBe('ready')
+      for (let frame = 0; frame < 120; frame++) {
+        advance(16)
+        path.push(scale())
+      }
+      expect(Math.max(...path.slice(1).map((value, index) => Math.abs(value - path[index])))).toBeLessThan(0.003)
+      advance(1500)
+      expect(glow(3)).toBeLessThan(0.05)
+    })
+
+    it('fades out and stops when there is nothing to show', async () => {
+      await mount()
+      advance(3000)
+      await act(async () => finish({ status: 'unavailable' }))
+      expect(status).toBe('unavailable')
+      expect(scale()).not.toBe(1)
+      advance(4000)
+      expect(scale()).toBe(1)
+      expect(painted.frame).toBe(RESTING_ZONES)
+      expect(frames.size).toBe(0)
+    })
+
+    it('tries again when switched off and on', async () => {
+      await mount()
+      await act(async () => finish({ status: 'unavailable' }))
+      await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
+      expect(status).toBe('off')
+      vi.mocked(api.getTrackBounceProfile).mockResolvedValue(ready())
+      await act(async () => useFullscreenStore.getState().setBounceEnabled(true))
+      expect(status).toBe('ready')
+    })
+  })
+
   it('ignores stale analysis after switching tracks', async () => {
     let resolve!: (response: BounceProfileResponse) => void
     vi.mocked(api.getTrackBounceProfile).mockReturnValueOnce(new Promise(done => (resolve = done)))
@@ -184,15 +248,18 @@ describe('fullscreen dynamic lifecycle', () => {
   it('rejects incomplete profile lanes', async () => {
     vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ ...ready(), bassData: '' })
     await mount()
-    expect(frames.size).toBe(0)
+    expect(status).toBe('unavailable')
     vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ ...ready(), midData: ready().trebleData })
     await mount({ trackId: 2 })
+    expect(status).toBe('unavailable')
+    advance(100)
     expect(frames.size).toBe(0)
   })
 
   it('paints new artwork colors at rest, without an animation', async () => {
     vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ status: 'unavailable' })
     await mount()
+    advance(100)
     painted.frame = null
     const colors: ZoneColor[] = [{ active: [1, 2, 3], peak: [4, 5, 6] }]
     await mount({ zoneColors: colors })

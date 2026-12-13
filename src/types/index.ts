@@ -193,6 +193,12 @@ export type BounceProfileResponse
   }
   | { status: 'unavailable' }
 
+/** How much of a track the visuals analyzer has heard, from 0 to 1. */
+export interface BounceProgress {
+  trackId: number
+  progress: number
+}
+
 export interface ProxySettings {
   enabled: boolean
   server: string

@@ -6,6 +6,7 @@
  * Curves are pure functions of playback time. Seeking needs no state to reset.
  */
 import { followEnergy, sampleProfileLane, type BounceHit, type BounceProfile } from '@/lib/bounce'
+import { AREA_COUNT } from '@/lib/color-zones'
 
 export const MOTION_STEP_MS = 10
 const DRUM_BANDS = 3
@@ -297,6 +298,25 @@ function choreographZone(zone: number, hits: BounceHit[], level: Float32Array, i
     }
   }
   return sides
+}
+
+/** Movement for a track that is still being analyzed: a slow tide climbing the
+ * zones, one side half a cycle behind the other, and artwork adrift on it. It
+ * keeps its own time, so it never passes for the beat.
+ */
+export function waitingMotion(seconds: number): MotionFrame {
+  const turn = 2 * Math.PI * seconds / 3.6
+  // Narrow crests with calm water between them.
+  const crest = (phase: number) => (0.5 + 0.5 * Math.cos(phase)) ** 3
+  const areas = Array.from({ length: AREA_COUNT }, (_, area) => turn - (area >> 1) * 0.95 - (area % 2) * Math.PI)
+  return {
+    impact: 0,
+    tilt: 0.55 * Math.sin(turn / 2),
+    body: 0.5 - 0.5 * Math.cos(turn),
+    glow: areas.map(phase => 0.06 + 0.56 * crest(phase)),
+    // Travel leads the light a little, like a swell before it breaks.
+    rise: areas.map(phase => 0.6 * crest(phase + 0.35)),
+  }
 }
 
 export function sampleMotion(motion: Choreography, seconds: number): MotionFrame {

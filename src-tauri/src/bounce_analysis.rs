@@ -16,6 +16,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use tauri::Emitter;
 
 use crate::cache;
 use crate::db::TrackBounceProfileRecord;
@@ -34,6 +35,7 @@ use normalization::{normalize_band, normalize_loudness, quantize};
 /// low and high mids, then air.
 pub const ALGORITHM_VERSION: i64 = 4;
 pub const FRAME_MS: i64 = 25;
+const PROGRESS_STEP: f32 = 0.02;
 const ZONE_COUNT: usize = 5;
 const ZONE_EDGES: [f32; ZONE_COUNT + 1] = [30.0, 100.0, 250.0, 1_000.0, 4_000.0, 16_000.0];
 
@@ -59,6 +61,14 @@ pub enum BounceProfileResponse {
         treble_data: String,
     },
     Unavailable,
+}
+
+/// How much of a track the analyzer has heard, from 0 to 1.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BounceProgress {
+    track_id: i64,
+    progress: f32,
 }
 
 impl BounceProfileResponse {
@@ -118,7 +128,14 @@ pub async fn profile_for_track(
     if state.bounce_requested_track.load(Ordering::Relaxed) != track_id {
         return BounceProfileResponse::Unavailable;
     }
-    let result = tauri::async_runtime::spawn_blocking(move || analyze_file(&path)).await;
+    let emitter = app.clone();
+    let seconds = track.duration;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        analyze_file(&path, seconds, |progress| {
+            let _ = emitter.emit("bounce:progress", BounceProgress { track_id, progress });
+        })
+    })
+    .await;
     let analyzed = match result {
         Ok(Ok(profile)) => profile,
         Ok(Err(error)) => {
@@ -159,7 +176,11 @@ struct AnalyzedProfile {
     treble: Vec<u8>,
 }
 
-fn analyze_file(path: &Path) -> anyhow::Result<AnalyzedProfile> {
+fn analyze_file(
+    path: &Path,
+    seconds: Option<i64>,
+    mut on_progress: impl FnMut(f32),
+) -> anyhow::Result<AnalyzedProfile> {
     let file = Box::new(File::open(path)?);
     let stream = MediaSourceStream::new(file, Default::default());
     let mut hint = Hint::new();
@@ -198,6 +219,15 @@ fn analyze_file(path: &Path) -> anyhow::Result<AnalyzedProfile> {
         params.sample_rate.unwrap_or(48_000)
     };
     let mut extractor = FeatureExtractor::new(sample_rate, channels);
+    let expected_frames = seconds.unwrap_or(0).max(0) as f32 * sample_rate as f32;
+    let mut reported = 0.0;
+    let mut report = |frames: usize| {
+        let progress = (frames as f32 / expected_frames).min(1.0);
+        if expected_frames > 0.0 && progress - reported >= PROGRESS_STEP {
+            reported = progress;
+            on_progress(progress);
+        }
+    };
 
     if is_opus {
         let mut decoder = ruopus::OpusDecoder::new(channels);
@@ -206,7 +236,10 @@ fn analyze_file(path: &Path) -> anyhow::Result<AnalyzedProfile> {
                 continue;
             }
             match decoder.decode_packet(&packet.data) {
-                Ok(samples) => extractor.push_interleaved(&samples),
+                Ok(samples) => {
+                    extractor.push_interleaved(&samples);
+                    report(extractor.total_frames);
+                }
                 Err(error) => tracing::debug!("skipping malformed Opus packet: {error}"),
             }
         }
@@ -232,6 +265,7 @@ fn analyze_file(path: &Path) -> anyhow::Result<AnalyzedProfile> {
                     samples.resize(buffer.samples_interleaved(), f32::MID);
                     buffer.copy_to_slice_interleaved(&mut samples);
                     extractor.push_interleaved(&samples);
+                    report(extractor.total_frames);
                 }
                 Err(SymphoniaError::DecodeError(_)) => continue,
                 Err(SymphoniaError::ResetRequired) => decoder.reset(),

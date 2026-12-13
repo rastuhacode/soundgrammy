@@ -19,6 +19,8 @@ import {
 } from '../audio/AudioProgressBar'
 import { AudioVolume } from '../audio/AudioVolume'
 import { QueueButton } from '../audio/queue/QueueButton'
+import { BounceProgress } from './BounceProgress'
+import { BounceSwitch } from './BounceSwitch'
 
 const CONTROLS_HIDE_DELAY = 3000
 /** A black and white cover pulses in soft light instead of color. */
@@ -54,13 +56,14 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
   const zoneLightRef = useRef<HTMLCanvasElement>(null)
   const [topColor, centerColor, bottomColor] = colors.map(color => artworkColorRange(color).rest)
   const chromaticZones = useMemo(() => zoneColors(hues), [hues])
+  const colorsByZone = chromaticZones ?? NEUTRAL_ZONES
 
-  useArtworkBounce({
+  const bounceStatus = useArtworkBounce({
     trackId: props.track.id,
     elementRef: artworkBounceRef,
     zonesRef,
     zoneLightRef,
-    zoneColors: chromaticZones ?? NEUTRAL_ZONES,
+    zoneColors: colorsByZone,
     currentTime: props.currentTime,
     isActuallyPlaying: props.isActuallyPlaying,
   })
@@ -169,7 +172,7 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
       <div className="relative z-10 flex h-full items-center justify-center px-10 pb-44 pt-12">
         <div
           key={props.track.id}
-          className="fullscreen-art-enter aspect-square w-[min(58vh,54vw)] min-w-64"
+          className="fullscreen-art-enter relative aspect-square w-[min(58vh,54vw)] min-w-64"
         >
           <div
             ref={artworkBounceRef}
@@ -190,6 +193,11 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
                   />
                 )}
           </div>
+          {bounceStatus !== 'off' && (
+            <div className="pointer-events-none absolute inset-x-1/4 top-full pt-6">
+              <BounceProgress trackId={props.track.id} status={bounceStatus} colors={colorsByZone} />
+            </div>
+          )}
         </div>
       </div>
 
@@ -214,6 +222,7 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              <BounceSwitch className="mr-1" />
               <LikeButton className="text-white hover:bg-white/10 hover:text-white" />
               <QueueButton
                 className="text-white hover:bg-white/10 hover:text-white"

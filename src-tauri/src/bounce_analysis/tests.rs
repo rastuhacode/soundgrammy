@@ -1,5 +1,5 @@
 use super::normalization::quantize;
-use super::FeatureExtractor;
+use super::{analyze_file, FeatureExtractor};
 
 fn sine(amplitude: f32, frequency: f32, seconds: f32) -> Vec<f32> {
     let sample_rate = 48_000.0;
@@ -50,6 +50,39 @@ fn silence_is_zero_and_short_input_is_safe() {
     let profile = extractor.finish().unwrap();
     assert!(profile.loudness.iter().all(|value| *value == 0));
     assert!(profile.hits.is_empty());
+}
+
+#[test]
+fn analysis_reports_steady_progress_up_to_the_end() {
+    let samples = sine(0.5, 220.0, 4.0);
+    let size = samples.len() as u32 * 2;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend([1_u16, 1].map(u16::to_le_bytes).concat());
+    wav.extend([48_000_u32, 96_000].map(u32::to_le_bytes).concat());
+    wav.extend([2_u16, 16].map(u16::to_le_bytes).concat());
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    for sample in samples {
+        wav.extend(((sample * 32_767.0) as i16).to_le_bytes());
+    }
+    let path = std::env::temp_dir().join(format!("bounce-progress-{}.wav", std::process::id()));
+    std::fs::write(&path, wav).unwrap();
+
+    let mut steps = Vec::new();
+    let profile = analyze_file(&path, Some(4), |progress| steps.push(progress));
+    let mut without_duration = 0;
+    let unknown = analyze_file(&path, None, |_| without_duration += 1);
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(profile.is_ok() && unknown.is_ok());
+    assert!((20..=50).contains(&steps.len()), "{steps:?}");
+    assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(*steps.last().unwrap() > 0.95 && *steps.last().unwrap() <= 1.0);
+    assert_eq!(without_duration, 0);
 }
 
 #[test]

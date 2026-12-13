@@ -6,6 +6,7 @@ import type {
   AuthUser,
   ArtworkChanged,
   BounceProfileResponse,
+  BounceProgress,
   PhoneSendCodeOutcome,
   CacheChanged,
   CacheTracksProgress,
@@ -347,6 +348,10 @@ export function onArtworkChanged(cb: (artwork: ArtworkChanged) => void): Promise
     const parsed = artworkChangedSchema.safeParse(event.payload)
     if (parsed.success) cb(parsed.data)
   })
+}
+
+export function onBounceProgress(cb: (progress: BounceProgress) => void): Promise<UnlistenFn> {
+  return listen<BounceProgress>('bounce:progress', event => cb(event.payload))
 }
 
 export function onAuthRevoked(cb: () => void): Promise<UnlistenFn> {
