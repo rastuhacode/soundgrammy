@@ -6,6 +6,10 @@
 //! user-only file under the (separate) development data directory. Release
 //! builds never compile this module and always use the OS credential store.
 //!
+//! Debug runs under the production identifier (e.g. `tauri dev` without the
+//! dev config) keep the OS store: their data directory holds the release
+//! session, whose key lives in the keychain.
+//!
 //! Set `SOUNDGRAMMY_DEV_KEYCHAIN=1` to use the real OS keychain in a debug build.
 
 use std::any::Any;
@@ -21,14 +25,24 @@ use keyring_core::{Credential, CredentialPersistence, Entry, Error, Result};
 const DIR_NAME: &str = "dev-keyring";
 const FILE_NAME: &str = "credentials.json";
 const OPT_OUT_ENV: &str = "SOUNDGRAMMY_DEV_KEYCHAIN";
+/// Release application identifier; never moved off the OS credential store.
+const PRODUCTION_NAMESPACE: &str = "com.soundgrammy.app";
 
 /// service -> user -> base64 secret
 type Contents = BTreeMap<String, BTreeMap<String, String>>;
 
-/// Replaces the OS credential store unless the developer opted out.
-/// Must run before any credential access.
-pub(crate) fn initialize_store(data_dir: &Path) -> std::io::Result<()> {
-    if std::env::var_os(OPT_OUT_ENV).is_some_and(|v| v == "1") {
+fn opted_out() -> bool {
+    std::env::var_os(OPT_OUT_ENV).is_some_and(|v| v == "1")
+}
+
+/// Replaces the OS credential store for a development `namespace` unless the
+/// developer opted out. Must run before any credential access.
+pub(crate) fn initialize_store(namespace: &str, data_dir: &Path) -> std::io::Result<()> {
+    if namespace == PRODUCTION_NAMESPACE {
+        tracing::info!("debug build with production identifier: using the OS keychain");
+        return Ok(());
+    }
+    if opted_out() {
         tracing::info!("debug build: using the OS keychain ({OPT_OUT_ENV}=1)");
         return Ok(());
     }
@@ -49,8 +63,12 @@ struct Inner {
 impl Inner {
     fn read(&self) -> Result<Contents> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| Error::BadStoreFormat(format!("{}: {e}", self.path.display()))),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                Error::BadStoreFormat(format!(
+                    "{}: {e} (delete it to reset development credentials)",
+                    self.path.display()
+                ))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Contents::new()),
             Err(e) => Err(Error::PlatformFailure(Box::new(e))),
         }
@@ -60,6 +78,7 @@ impl Inner {
         let bytes =
             serde_json::to_vec_pretty(contents).map_err(|e| Error::PlatformFailure(Box::new(e)))?;
         crate::atomic_file::write(&self.path, &bytes)
+            .and_then(|()| restrict_to_owner(&self.path, 0o600))
             .map_err(|e| Error::PlatformFailure(Box::new(e)))
     }
 
@@ -72,6 +91,16 @@ impl Inner {
     }
 }
 
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct FileStore {
     inner: Arc<Inner>,
@@ -82,11 +111,7 @@ impl FileStore {
         let dir = data_dir.join(DIR_NAME);
         std::fs::create_dir_all(&dir)?;
         // Temp files from atomic writes land here too, so restrict the directory.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        restrict_to_owner(&dir, 0o700)?;
         Ok(Arc::new(Self {
             inner: Arc::new(Inner {
                 path: dir.join(FILE_NAME),
@@ -229,15 +254,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn credential_directory_is_user_only() {
+    fn credential_directory_and_file_are_user_only() {
         use std::os::unix::fs::PermissionsExt;
+        let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let dir = temp_dir();
-        FileStore::open(&dir).unwrap();
-        let mode = std::fs::metadata(dir.join(DIR_NAME))
+        let store = FileStore::open(&dir).unwrap();
+        store
+            .build("svc", "user", None)
             .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
+            .set_password("x")
+            .unwrap();
+        assert_eq!(mode(dir.join(DIR_NAME)), 0o700);
+        assert_eq!(mode(dir.join(DIR_NAME).join(FILE_NAME)), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn production_namespace_keeps_os_store() {
+        let dir = temp_dir();
+        initialize_store(PRODUCTION_NAMESPACE, &dir).unwrap();
+        assert!(!dir.join(DIR_NAME).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -245,11 +281,11 @@ mod tests {
     /// This is the only test that touches the process-wide default store.
     #[test]
     fn keyring_entries_use_file_store_after_initialization() {
-        if std::env::var_os(OPT_OUT_ENV).is_some() {
+        if opted_out() {
             return;
         }
         let dir = temp_dir();
-        initialize_store(&dir).unwrap();
+        initialize_store("com.soundgrammy.app.dev", &dir).unwrap();
         keyring::Entry::new("soundgrammy.test", "user")
             .unwrap()
             .set_password("from-keyring-crate")
