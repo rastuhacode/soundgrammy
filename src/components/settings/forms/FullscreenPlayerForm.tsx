@@ -46,7 +46,7 @@ export function FullscreenPlayerForm() {
     >
       <FieldSet>
         <FieldDescription className="text-xs">
-          Prevent normal inactivity from dimming or turning off the display while the fullscreen player is open. This may increase battery usage.
+          Prevent normal inactivity from dimming or turning off the display while a track plays in the fullscreen player. This may increase battery usage.
         </FieldDescription>
 
         <form.Field name="keepDisplayAwake">
