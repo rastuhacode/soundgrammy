@@ -35,20 +35,23 @@ fn opted_out() -> bool {
     std::env::var_os(OPT_OUT_ENV).is_some_and(|v| v == "1")
 }
 
-/// Replaces the OS credential store for a development `namespace` unless the
-/// developer opted out. Must run before any credential access.
+fn uses_os_store(namespace: &str) -> bool {
+    namespace == PRODUCTION_NAMESPACE || opted_out()
+}
+
+/// Installs the credential store for a debug build: file-backed for a development
+/// `namespace`, or the OS store for the production one or when the developer opted
+/// out. Must run before any credential access.
 pub(crate) fn initialize_store(namespace: &str, data_dir: &Path) -> std::io::Result<()> {
-    if namespace == PRODUCTION_NAMESPACE {
-        tracing::info!("debug build with production identifier: using the OS keychain");
+    if uses_os_store(namespace) {
+        // Debug builds read credentials through `keyring_core`, which has no store
+        // until `keyring` installs the OS one here.
+        match keyring::Entry::store_status() {
+            Ok(()) => tracing::info!("debug build: using the OS keychain"),
+            Err(error) => tracing::warn!(%error, "debug build: OS keychain unavailable"),
+        }
         return Ok(());
     }
-    if opted_out() {
-        tracing::info!("debug build: using the OS keychain ({OPT_OUT_ENV}=1)");
-        return Ok(());
-    }
-    // `keyring` installs the OS store lazily on first use; force that now so it
-    // cannot replace the development store later.
-    let _ = keyring::Entry::store_status();
     keyring_core::set_default_store(FileStore::open(data_dir)?);
     tracing::info!("debug build: using file-backed development credential store");
     Ok(())
@@ -271,24 +274,23 @@ mod tests {
 
     #[test]
     fn production_namespace_keeps_os_store() {
-        let dir = temp_dir();
-        initialize_store(PRODUCTION_NAMESPACE, &dir).unwrap();
-        assert!(!dir.join(DIR_NAME).exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(uses_os_store(PRODUCTION_NAMESPACE));
+        assert_eq!(uses_os_store("com.soundgrammy.app.dev"), opted_out());
     }
 
-    /// The `keyring` crate installs the OS store lazily; initialization must win.
+    /// Goes through the app's own credential alias, so it also covers machines
+    /// without an OS credential store, such as headless Linux.
     /// This is the only test that touches the process-wide default store.
     #[test]
-    fn keyring_entries_use_file_store_after_initialization() {
+    fn app_credentials_use_file_store_after_initialization() {
         if opted_out() {
             return;
         }
         let dir = temp_dir();
         initialize_store("com.soundgrammy.app.dev", &dir).unwrap();
-        keyring::Entry::new("soundgrammy.test", "user")
+        crate::session::credential_store::Entry::new("soundgrammy.test", "user")
             .unwrap()
-            .set_password("from-keyring-crate")
+            .set_password("from-app")
             .unwrap();
         let stored = FileStore::open(&dir)
             .unwrap()
@@ -296,7 +298,7 @@ mod tests {
             .unwrap()
             .get_password()
             .unwrap();
-        assert_eq!(stored, "from-keyring-crate");
+        assert_eq!(stored, "from-app");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

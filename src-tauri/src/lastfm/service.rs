@@ -7,11 +7,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{Mutex, Notify};
 
-#[cfg(not(target_os = "android"))]
-use keyring as credential_store;
-#[cfg(target_os = "android")]
-use keyring_core as credential_store;
-
 use crate::config::Config;
 use crate::db::{
     Db, LastFmQueueInsert, SETTING_LASTFM_ACCOUNT_KEY, SETTING_LASTFM_ENABLED,
@@ -22,6 +17,7 @@ use crate::lastfm::api::{LastFmClient, LastFmError};
 use crate::lastfm::models::{
     LastFmAuthState, LastFmSafeIssue, LastFmScrobble, LastFmStatus, PlaybackSnapshot,
 };
+use crate::session::credential_store;
 use crate::state::AppState;
 
 mod auth;
