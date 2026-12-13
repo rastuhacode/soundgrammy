@@ -5,10 +5,10 @@ use tauri::{AppHandle, State};
 
 use crate::cache;
 use crate::db::{LibraryBatch, LibraryPage, Profile, Track};
-use crate::display_wake::DisplayWakeState;
 use crate::error::AppResult;
 use crate::state::AppState;
 use crate::telegram::saved_music::{self, SyncMode, SyncResult};
+use crate::wake::WakeState;
 
 pub(crate) mod auth;
 pub(crate) mod lastfm;
@@ -79,14 +79,14 @@ pub async fn sync_status(state: State<'_, AppState>) -> AppResult<Option<String>
     }
 }
 
-/// Holds only user-idle display/system assertions. Explicit or emergency sleep
-/// remains controlled by the operating system.
+/// Keeps the display awake during active playback. Holds only user-idle
+/// assertions; explicit or emergency sleep remains controlled by the operating system.
 #[tauri::command]
 pub async fn set_fullscreen_display_awake(
-    state: State<'_, DisplayWakeState>,
+    state: State<'_, WakeState>,
     enabled: bool,
 ) -> AppResult<()> {
-    state.set_enabled(enabled)
+    state.set_fullscreen(enabled)
 }
 
 // ---- media ---------------------------------------------------------------

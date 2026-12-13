@@ -14,6 +14,12 @@ Metadata and artwork are scoped to the current track and attempt. Position advan
 
 See the [README](../README.md#supported-platforms) for distribution support and [CI](../.github/workflows/ci.yml) for automated build coverage.
 
+## Desktop sleep
+
+The [wake worker](../src-tauri/src/wake.rs) follows the same presentation as the OS media controls. Playing, buffering, and the handoff to the next track block user-idle system sleep, while the display may still dim and turn off. The fullscreen player also keeps the display awake during playback when its "Keep display awake" setting is on, which is the default. Pausing, an error, or an empty queue releases every hold, in fullscreen too. If the display hold is unavailable, playback falls back to blocking system sleep only, and a hold that cannot be acquired is retried every 30 seconds. Explicit sleep, such as closing a laptop lid or choosing Sleep, stays under OS control. Inspect the assertion with `powercfg /requests` on Windows, `pmset -g assertions` on macOS, and `systemd-inhibit --list` on Linux.
+
+On Linux the playback hold is a logind `idle` inhibitor. Desktop environments with their own power manager, including GNOME and KDE Plasma, may not honor it for automatic suspend, so playback there can still be interrupted.
+
 ## Android lifecycle
 
 Android requires API 26 or newer for CPAL's AAudio backend. Tao initializes the shared NDK context during Activity startup. The Rust [Android audio entry point](../src-tauri/src/audio/android.rs) attaches the media session lazily through the main WebView. Later OS commands reach the native worker directly.
@@ -41,5 +47,7 @@ Record the device, OS version, app build, cache state, and observed result for e
 | Wi-Fi to cellular, offline, then reconnect | Verified chunks are retained and playback recovers or reports a recoverable error. |
 | Android Recents swipe, force-stop, explicit exit, and service destruction | Playback stops and releases platform resources. After process exit the next launch starts idle. |
 | Desktop device changes, sleep/wake, and no-device scenarios | Output transitions or reports a recoverable failure. |
+| Desktop playback left idle past the OS sleep timeout | The display turns off, the system stays awake, and playback continues. After a pause, the system sleeps normally. |
+| Desktop fullscreen playback left idle, with "Keep display awake" on and then off | On: the display stays on until playback is paused. Off: the display turns off while the system stays awake. |
 | Seek, buffer, repeat, clear statistics, and resume during actual output | Local history respects the settings boundary. Last.fm queues at most one scrobble per qualified attempt. |
 | Extended mixed-format playback | Record CPU, memory, underruns, and worker count. On mobile, also record battery use and wake-lock duration. |

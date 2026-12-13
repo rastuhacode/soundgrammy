@@ -14,7 +14,6 @@ mod cache;
 mod commands;
 mod config;
 mod db;
-mod display_wake;
 mod error;
 mod export;
 mod lastfm;
@@ -26,6 +25,7 @@ mod state;
 mod streaming;
 mod telegram;
 mod time;
+mod wake;
 
 use tauri::Manager;
 
@@ -52,7 +52,7 @@ pub fn run() {
             #[cfg(target_os = "android")]
             android_keyring::initialize_store().map_err(error::AppError::msg)?;
 
-            app.manage(display_wake::DisplayWakeState::new()?);
+            app.manage(wake::WakeState::new()?);
 
             #[cfg(all(target_os = "android", debug_assertions))]
             let debug_suffix = handle
