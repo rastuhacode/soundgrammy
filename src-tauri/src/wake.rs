@@ -1,7 +1,8 @@
 //! Native user-idle sleep inhibition for audio playback and the fullscreen player.
 //!
 //! Active playback keeps the system awake but lets the display turn off, like
-//! desktop music players. The fullscreen player also keeps the display on.
+//! desktop music players. The fullscreen player can also keep the display on
+//! while a track plays. Nothing is held while playback is paused.
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod platform {
@@ -28,7 +29,7 @@ mod platform {
     /// The single native lease derived from every wake reason.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Hold {
-        /// Display and system stay awake while the fullscreen player is open.
+        /// Display and system stay awake for playback in the fullscreen player.
         Display,
         /// The system stays awake for playback; the display may still turn off.
         System,
@@ -36,18 +37,16 @@ mod platform {
 
     impl Hold {
         fn desired(fullscreen: bool, playback: bool) -> Option<Self> {
-            if fullscreen {
-                Some(Self::Display)
-            } else if playback {
-                Some(Self::System)
-            } else {
-                None
+            match (playback, fullscreen) {
+                (false, _) => None,
+                (true, true) => Some(Self::Display),
+                (true, false) => Some(Self::System),
             }
         }
 
         fn reason(self) -> &'static str {
             match self {
-                Self::Display => "Fullscreen player is open",
+                Self::Display => "Playing audio in fullscreen",
                 Self::System => "Playing audio",
             }
         }
@@ -77,7 +76,8 @@ mod platform {
             })
         }
 
-        /// Enables or disables display/system idle inhibition for fullscreen.
+        /// Sets whether active playback also keeps the display awake, which the
+        /// fullscreen player requests when its setting is on. Holds nothing by itself.
         ///
         /// `sleep(false)` is intentional: explicit/forced sleep such as closing a
         /// laptop lid, selecting Sleep, or an emergency power event stays under OS
@@ -205,7 +205,7 @@ mod platform {
                 }
                 Err(error) => {
                     // Losing the display hold must not also let playback sleep.
-                    if hold == Hold::Display && self.playback {
+                    if hold == Hold::Display {
                         match (self.create)(Hold::System) {
                             Ok(lease) => self.lease = Some((Hold::System, lease)),
                             Err(error) => {
@@ -254,10 +254,10 @@ mod platform {
         }
 
         #[test]
-        fn playback_never_keeps_the_display_on() {
+        fn only_active_playback_holds_anything() {
             assert_eq!(Hold::desired(false, false), None);
+            assert_eq!(Hold::desired(true, false), None);
             assert_eq!(Hold::desired(false, true), Some(Hold::System));
-            assert_eq!(Hold::desired(true, false), Some(Hold::Display));
             assert_eq!(Hold::desired(true, true), Some(Hold::Display));
         }
 
@@ -271,8 +271,9 @@ mod platform {
             for (fullscreen, playback, expected) in [
                 (false, true, Some(Hold::System)),
                 (true, true, Some(Hold::Display)),
+                (true, false, None), // Paused in fullscreen.
+                (true, true, Some(Hold::Display)),
                 (false, true, Some(Hold::System)),
-                (true, false, Some(Hold::Display)),
                 (false, false, None),
             ] {
                 worker.fullscreen = fullscreen;
@@ -297,7 +298,7 @@ mod platform {
             assert_eq!(held(&worker), Some(Hold::System));
 
             worker.playback = false;
-            assert!(worker.update_lease().is_err());
+            worker.update_lease().unwrap();
             assert_eq!(held(&worker), None);
         }
 

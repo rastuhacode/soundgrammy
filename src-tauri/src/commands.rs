@@ -79,8 +79,8 @@ pub async fn sync_status(state: State<'_, AppState>) -> AppResult<Option<String>
     }
 }
 
-/// Holds only user-idle display/system assertions. Explicit or emergency sleep
-/// remains controlled by the operating system.
+/// Keeps the display awake during active playback. Holds only user-idle
+/// assertions; explicit or emergency sleep remains controlled by the operating system.
 #[tauri::command]
 pub async fn set_fullscreen_display_awake(
     state: State<'_, WakeState>,
