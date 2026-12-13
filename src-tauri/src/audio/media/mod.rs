@@ -233,6 +233,7 @@ impl State {
             if !changed_identity {
                 next.artwork = old.artwork.clone();
                 let transition = old.status != next.status
+                    || old.background_active != next.background_active
                     || old.actions != next.actions
                     || old.duration != next.duration
                     || old.title != next.title
@@ -288,8 +289,13 @@ pub fn publish(app: &AppHandle, snapshot: &Snapshot, immediate: bool) {
         != next.identity.as_ref())
     .then(|| next.identity.clone())
     .flatten();
+    let background_active = next.background_active;
     if !state.accept(next, immediate) {
         return;
+    }
+    // Still under the bridge lock so wake updates follow revision order.
+    if let Some(wake) = app.try_state::<crate::wake::WakeState>() {
+        wake.set_playback(background_active);
     }
     drop(state);
     schedule(app);
@@ -360,6 +366,9 @@ pub fn shutdown(app: &AppHandle) {
     if let Some(bridge) = app.try_state::<Bridge>() {
         let mut state = bridge.state.lock().unwrap_or_else(|p| p.into_inner());
         state.close();
+    }
+    if let Some(wake) = app.try_state::<crate::wake::WakeState>() {
+        wake.set_playback(false);
     }
     ADAPTER.with(|a| {
         a.borrow_mut().take();
