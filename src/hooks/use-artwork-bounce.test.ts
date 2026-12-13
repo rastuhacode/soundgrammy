@@ -3,11 +3,20 @@ import { act, createElement, useEffect, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { RESTING_ZONES, type ZoneColor, type ZoneFrame } from '@/lib/color-zones'
 import { useFullscreenStore } from '@/stores/fullscreen-store'
 import type { BounceProfileResponse } from '@/types'
-import { useArtworkBounce } from './use-artwork-bounce'
+import { useArtworkBounce, type BounceStatus } from './use-artwork-bounce'
 
 vi.mock('@/lib/api', () => ({ api: { getTrackBounceProfile: vi.fn() } }))
+const painted = vi.hoisted(() => ({ frame: null as ZoneFrame | null, colors: [] as ZoneColor[] }))
+vi.mock('@/lib/color-zones', async importOriginal => ({
+  ...await importOriginal<typeof import('@/lib/color-zones')>(),
+  ZonePainter: class {
+    setColors(colors: ZoneColor[]) { painted.colors = colors }
+    paint(frame: ZoneFrame) { painted.frame = frame }
+  },
+}))
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: vi.fn() }))
 
 let root: Root
@@ -17,29 +26,37 @@ let frames: Map<number, FrameRequestCallback>
 let nextFrame: number
 let reduced: boolean
 
-function Harness({ trackId = 1, currentTime = 0, playing = true }: { trackId?: number, currentTime?: number, playing?: boolean }) {
+const COLORS: ZoneColor[] = []
+let status: BounceStatus
+
+function Harness({ trackId = 1, currentTime = 0, playing = true, zoneColors = COLORS }: { trackId?: number, currentTime?: number, playing?: boolean, zoneColors?: ZoneColor[] }) {
   const elementRef = useRef<HTMLDivElement>(null)
-  const paletteRef = useRef<HTMLDivElement>(null)
+  const zonesRef = useRef(document.createElement('canvas'))
+  const zoneLightRef = useRef(document.createElement('canvas'))
   useEffect(() => {
     const artwork = document.createElement('div')
-    const palette = document.createElement('div')
     artwork.dataset.artwork = 'true'
-    palette.dataset.palette = 'true'
     elementRef.current = artwork
-    paletteRef.current = palette
-    container.append(artwork, palette)
-    return () => {
-      artwork.remove()
-      palette.remove()
-    }
+    container.append(artwork)
+    return () => artwork.remove()
   }, [])
-  useArtworkBounce({ trackId, currentTime, isActuallyPlaying: playing, elementRef, paletteRef })
+  const current = useArtworkBounce({ trackId, currentTime, isActuallyPlaying: playing, elementRef, zonesRef, zoneLightRef, zoneColors })
+  useEffect(() => {
+    status = current
+  }, [current])
   return null
 }
 
-function ready(): BounceProfileResponse {
-  const lane = (value: number) => btoa(String.fromCharCode(...new Uint8Array(400).fill(value)))
-  return { status: 'ready', algorithmVersion: 2, frameMs: 25, durationMs: 10_000, loudnessData: lane(220), onsetData: lane(150), bassData: lane(255), midData: lane(0), trebleData: lane(0) }
+const encode = (bytes: ArrayLike<number>) => btoa(String.fromCharCode(...Array.from(bytes)))
+
+function encodeHits(hits: { timeMs: number, band: number, strength?: number }[]) {
+  return encode(hits.flatMap(({ timeMs, band, strength = 255 }) => [timeMs & 255, timeMs >> 8, 0, 0, band, strength]))
+}
+
+/** Ten seconds with a kick every half second, in the artwork and in the sub zone. */
+function ready(hits = Array.from({ length: 40 }, (_, index) => ({ timeMs: (index >> 1) * 500, band: index % 2 * 3 }))): Extract<BounceProfileResponse, { status: 'ready' }> {
+  const lane = (value: number, count = 1) => encode(new Uint8Array(400 * count).fill(value))
+  return { status: 'ready', algorithmVersion: 5, frameMs: 25, durationMs: 10_000, loudnessData: lane(220), hitData: encodeHits(hits), bassData: lane(0, 2), midData: lane(0, 2), trebleData: lane(0) }
 }
 
 async function mount(props = {}) {
@@ -59,9 +76,9 @@ function advance(milliseconds: number) {
 }
 
 const artwork = () => container.querySelector<HTMLElement>('[data-artwork]')!
-const palette = () => container.querySelector<HTMLElement>('[data-palette]')!
-const energy = (band: string) => Number(palette().style.getPropertyValue(`--fullscreen-${band}-energy`))
-const spread = (band: string) => Number(palette().style.getPropertyValue(`--fullscreen-${band}-spread`))
+const glow = (zone: number) => Math.max(painted.frame!.glow[zone * 2], painted.frame!.glow[zone * 2 + 1])
+const scale = () => Number(artwork().style.transform.match(/scale\(([\d.]+)\)/)![1])
+const tilt = () => Number(artwork().style.transform.match(/rotate\((-?[\d.]+)deg\)/)![1])
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -93,30 +110,127 @@ afterEach(async () => {
 })
 
 describe('fullscreen dynamic lifecycle', () => {
-  it('routes bass to the lower palette, settles on pause, and resets when disabled', async () => {
+  it('moves and lights up on a kick, then falls back before the next one', async () => {
     await mount()
-    advance(1200)
-    expect(energy('bass')).toBeGreaterThan(0.1)
-    expect(energy('mid')).toBe(0)
-    expect(energy('treble')).toBe(0)
-    expect(artwork().style.transform).not.toContain('scale(1)')
-    await mount({ currentTime: 1.2, playing: false })
+    advance(2016)
+    expect(scale()).toBeGreaterThan(1.05)
+    expect(glow(0)).toBeGreaterThan(0.5)
+    for (const zone of [1, 2, 3, 4]) expect(glow(zone)).toBe(0)
+    advance(384)
+    expect(scale()).toBeLessThan(1.02)
+  })
+
+  it('tilts on a snare to alternating sides', async () => {
+    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(ready([
+      ...Array.from({ length: 10 }, (_, index) => ({ timeMs: index * 1000, band: 0 })),
+      ...Array.from({ length: 9 }, (_, index) => ({ timeMs: index * 1000 + 500, band: 1 })),
+    ].sort((a, b) => a.timeMs - b.timeMs)))
+    await mount()
+    advance(2528)
+    const first = tilt()
+    advance(1008)
+    expect(Math.abs(first)).toBeGreaterThan(0.4)
+    expect(Math.sign(tilt())).toBe(-Math.sign(first))
+  })
+
+  it('settles on pause, stops drawing, and picks up again on resume', async () => {
+    await mount()
+    advance(2016)
+    await mount({ currentTime: 2.016, playing: false })
     advance(2500)
-    expect(energy('bass')).toBeLessThan(0.001)
-    await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
-    expect(artwork().style.transform).toContain('scale(1)')
-    expect(energy('bass')).toBe(0)
-    expect(spread('bass')).toBe(0)
+    expect(scale()).toBe(1)
+    expect(glow(0)).toBe(0)
     expect(frames.size).toBe(0)
+    await mount({ currentTime: 2.016, playing: true })
+    advance(1504)
+    expect(scale()).toBeGreaterThan(1.05)
+  })
+
+  it('resets when disabled', async () => {
+    await mount()
+    advance(2016)
+    await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
+    expect(scale()).toBe(1)
+    expect(glow(0)).toBe(0)
+    expect(painted.frame).toBe(RESTING_ZONES)
+    expect(frames.size).toBe(0)
+  })
+
+  it('picks up at once when switched back on, without analyzing again', async () => {
+    await mount()
+    await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
+    await act(async () => useFullscreenStore.getState().setBounceEnabled(true))
+    expect(status).toBe('ready')
+    expect(api.getTrackBounceProfile).toHaveBeenCalledOnce()
   })
 
   it('keeps artwork stationary while analysis is unavailable', async () => {
     vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ status: 'unavailable' })
     await mount()
     advance(2000)
-    expect(artwork().style.transform).toContain('scale(1)')
-    expect(energy('bass')).toBe(0)
+    expect(scale()).toBe(1)
+    expect(glow(0)).toBe(0)
     expect(frames.size).toBe(0)
+  })
+
+  describe('while a track is being analyzed', () => {
+    let finish!: (response: BounceProfileResponse) => void
+    beforeEach(() => {
+      vi.mocked(api.getTrackBounceProfile).mockReturnValue(new Promise(done => (finish = done)))
+    })
+    const everyZoneLitWithin = (milliseconds: number) => {
+      const lit = new Set<number>()
+      for (let elapsed = 0; elapsed < milliseconds; elapsed += 64) {
+        advance(64)
+        for (const zone of [0, 1, 2, 3, 4]) if (glow(zone) > 0.4) lit.add(zone)
+      }
+      return lit.size === 5
+    }
+
+    it('sends a wave through every zone, even before playback starts', async () => {
+      await mount({ playing: false })
+      expect(status).toBe('preparing')
+      advance(2000)
+      expect(everyZoneLitWithin(4000)).toBe(true)
+      expect(scale()).toBeLessThan(1.031)
+    })
+
+    it('hands over to the real motion without a jump', async () => {
+      await mount()
+      advance(4000)
+      const path = [scale()]
+      await act(async () => finish(ready([{ timeMs: 9000, band: 0 }])))
+      expect(status).toBe('ready')
+      for (let frame = 0; frame < 120; frame++) {
+        advance(16)
+        path.push(scale())
+      }
+      expect(Math.max(...path.slice(1).map((value, index) => Math.abs(value - path[index])))).toBeLessThan(0.003)
+      advance(1500)
+      expect(glow(3)).toBeLessThan(0.05)
+    })
+
+    it('fades out and stops when there is nothing to show', async () => {
+      await mount()
+      advance(3000)
+      await act(async () => finish({ status: 'unavailable' }))
+      expect(status).toBe('unavailable')
+      expect(scale()).not.toBe(1)
+      advance(4000)
+      expect(scale()).toBe(1)
+      expect(painted.frame).toBe(RESTING_ZONES)
+      expect(frames.size).toBe(0)
+    })
+
+    it('tries again when switched off and on', async () => {
+      await mount()
+      await act(async () => finish({ status: 'unavailable' }))
+      await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
+      expect(status).toBe('off')
+      vi.mocked(api.getTrackBounceProfile).mockResolvedValue(ready())
+      await act(async () => useFullscreenStore.getState().setBounceEnabled(true))
+      expect(status).toBe('ready')
+    })
   })
 
   it('ignores stale analysis after switching tracks', async () => {
@@ -127,7 +241,7 @@ describe('fullscreen dynamic lifecycle', () => {
     await mount({ trackId: 2 })
     await act(async () => resolve(ready()))
     advance(1200)
-    expect(energy('bass')).toBe(0)
+    expect(glow(0)).toBe(0)
     expect(frames.size).toBe(0)
   })
 
@@ -136,172 +250,66 @@ describe('fullscreen dynamic lifecycle', () => {
     await mount()
     expect(api.getTrackBounceProfile).not.toHaveBeenCalled()
     expect(frames.size).toBe(0)
-    expect(energy('bass')).toBe(0)
+    expect(glow(0)).toBe(0)
   })
 
   it('rejects incomplete profile lanes', async () => {
-    const response = ready()
-    if (response.status === 'ready') response.bassData = ''
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
+    vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ ...ready(), bassData: '' })
     await mount()
+    expect(status).toBe('unavailable')
+    vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ ...ready(), midData: ready().trebleData })
+    await mount({ trackId: 2 })
+    expect(status).toBe('unavailable')
+    advance(100)
     expect(frames.size).toBe(0)
   })
 
-  it('clears old energy when seeking into a silent section', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const values = new Uint8Array(400).fill(255, 0, 80)
-      const data = btoa(String.fromCharCode(...values))
-      response.loudnessData = response.onsetData = response.bassData = data
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
+  it('paints new artwork colors at rest, without an animation', async () => {
+    vi.mocked(api.getTrackBounceProfile).mockResolvedValue({ status: 'unavailable' })
     await mount()
-    advance(1200)
-    expect(energy('bass')).toBeGreaterThan(0.1)
-    await mount({ currentTime: 5 })
+    advance(100)
+    painted.frame = null
+    const colors: ZoneColor[] = [{ active: [1, 2, 3], peak: [4, 5, 6] }]
+    await mount({ zoneColors: colors })
+    expect(painted.colors).toBe(colors)
+    expect(painted.frame).toBe(RESTING_ZONES)
+  })
+
+  it('drops the old pose when seeking', async () => {
+    await mount()
+    advance(2016)
+    expect(scale()).toBeGreaterThan(1.05)
+    await mount({ currentTime: 6 })
     advance(16)
-    expect(energy('bass')).toBe(0)
-    expect(artwork().style.transform).toContain('scale(1)')
-    expect(spread('bass')).toBe(0)
-  })
-
-  it('releases energy after the analyzed track ends', async () => {
-    await mount({ currentTime: 8 })
-    advance(1200)
-    expect(energy('bass')).toBeGreaterThan(0.1)
-    advance(3500)
-    expect(energy('bass')).toBeLessThan(0.001)
-  })
-
-  it('lets simultaneous color fields linger and mix between hits, then settle', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const values = new Uint8Array(400).fill(255, 0, 80)
-      const data = btoa(String.fromCharCode(...values))
-      response.bassData = response.midData = response.trebleData = data
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
-    await mount()
-    advance(2500)
-    for (const band of ['bass', 'mid', 'treble']) {
-      expect(energy(band)).toBeGreaterThan(0.03)
-    }
-    advance(3000)
-    for (const band of ['bass', 'mid', 'treble']) {
-      expect(energy(band)).toBeLessThan(0.03)
-    }
-  })
-
-  it('lets a band hit spread outward after its color pulse starts to fade', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const values = new Uint8Array(400).fill(180)
-      values.fill(255, 80, 83)
-      response.bassData = btoa(String.fromCharCode(...values))
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
-    await mount({ currentTime: 1 })
-    advance(900)
-    const sustained = energy('bass')
-    advance(144)
-    const hit = energy('bass')
-    const initialSpread = spread('bass')
-    expect(hit).toBeGreaterThan(sustained + 0.3)
-    expect(energy('mid')).toBe(0)
-    expect(energy('treble')).toBe(0)
-    expect(spread('mid')).toBe(0)
-    expect(spread('treble')).toBe(0)
-    advance(112)
-    expect(energy('bass')).toBeLessThan(hit)
-    expect(spread('bass')).toBeGreaterThan(initialSpread)
-    advance(388)
-    expect(energy('bass')).toBeLessThan(hit - 0.2)
-    expect(energy('bass')).toBeGreaterThan(sustained)
-  })
-
-  it('retains most of a quiet hit’s color pulse while prioritizing loud artwork hits', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const loudness = new Uint8Array(400).fill(120)
-      loudness.fill(200, 120)
-      const bass = new Uint8Array(400).fill(180)
-      bass.fill(255, 80, 83)
-      bass.fill(255, 200, 203)
-      response.loudnessData = btoa(String.fromCharCode(...loudness))
-      response.bassData = btoa(String.fromCharCode(...bass))
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
-    const lift = () => Math.abs(Number.parseFloat(artwork().style.transform.split(',')[1]))
-
-    await mount({ currentTime: 1 })
-    advance(1056)
-    const quiet = { lift: lift(), color: energy('bass'), spread: spread('bass') }
-    expect(quiet.color).toBeGreaterThan(0.1)
-
-    await mount({ currentTime: 4 })
-    advance(1056)
-    expect(lift()).toBeGreaterThan(quiet.lift * 2)
-    expect(quiet.color).toBeGreaterThan(energy('bass') * 0.8)
-    expect(quiet.spread).toBeGreaterThan(spread('bass') * 0.8)
-    expect(energy('bass')).toBeGreaterThan(quiet.color)
-  })
-
-  it('gives upper bands less lift and a slower response than bass', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const withHit = (frame: number) => {
-        const values = new Uint8Array(400).fill(100)
-        values.fill(255, frame, frame + 3)
-        return btoa(String.fromCharCode(...values))
-      }
-      response.trebleData = withHit(80)
-      response.midData = withHit(160)
-      response.bassData = withHit(240)
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
-    const lift = () => Math.abs(Number.parseFloat(artwork().style.transform.split(',')[1]))
-
-    await mount({ currentTime: 1 })
-    advance(1056)
-    expect(energy('treble')).toBeGreaterThan(0.4)
-    const trebleLift = lift()
-    expect(trebleLift).toBeGreaterThan(0)
-    advance(160)
-    const trebleTail = lift() / trebleLift
-
-    await mount({ currentTime: 3 })
-    advance(1056)
-    const midLift = lift()
-    expect(midLift).toBeGreaterThan(trebleLift * 2)
-
-    await mount({ currentTime: 5 })
-    advance(1056)
-    const bassLift = lift()
-    expect(bassLift).toBeGreaterThan(midLift * 2.5)
-    advance(160)
-    expect(lift() / bassLift).toBeLessThan(trebleTail)
-  })
-
-  it('lets mid hits take over during sustained bass and restores bass priority after a kick', async () => {
-    const response = ready()
-    if (response.status === 'ready') {
-      const bass = new Uint8Array(400).fill(180)
-      const mid = new Uint8Array(400).fill(100)
-      bass.fill(255, 128, 131)
-      for (const frame of [38, 90, 146]) mid.fill(255, frame, frame + 3)
-      response.bassData = btoa(String.fromCharCode(...bass))
-      response.midData = btoa(String.fromCharCode(...mid))
-    }
-    vi.mocked(api.getTrackBounceProfile).mockResolvedValue(response)
-    const lift = () => Math.abs(Number.parseFloat(artwork().style.transform.split(',')[1]))
-
-    await mount()
+    expect(scale()).toBeLessThan(1.02)
+    expect(glow(0)).toBeLessThan(0.2)
     advance(1008)
-    const earlyHit = lift()
-    advance(1296)
-    const lateHit = lift()
-    expect(lateHit).toBeGreaterThan(earlyHit * 1.2)
-    advance(1408)
-    expect(lift()).toBeLessThan(lateHit)
+    expect(scale()).toBeGreaterThan(1.05)
+  })
+
+  it('stays on the beat when position reports arrive late', async () => {
+    await mount()
+    for (let elapsed = 160; elapsed <= 2880; elapsed += 160) {
+      advance(160)
+      await mount({ currentTime: (elapsed - (elapsed % 480) / 16) / 1000 })
+    }
+    const path: number[] = []
+    for (let frame = 0; frame < 16; frame++) {
+      advance(16)
+      path.push(scale())
+    }
+    // The kick at 3 s is 120 ms away from the first sampled frame.
+    const hit = path.indexOf(Math.max(...path)) * 16 + 2896
+    expect(Math.abs(hit - 3015)).toBeLessThan(45)
+  })
+
+  it('settles after the analyzed track ends', async () => {
+    await mount({ currentTime: 8 })
+    advance(1024)
+    expect(glow(0)).toBeGreaterThan(0.3)
+    advance(4000)
+    expect(glow(0)).toBe(0)
+    expect(scale()).toBe(1)
+    expect(frames.size).toBe(0)
   })
 })

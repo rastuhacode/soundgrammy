@@ -131,7 +131,9 @@ pub struct TrackBounceProfileRecord {
     pub duration_ms: i64,
     pub file_size: Option<i64>,
     pub loudness: Vec<u8>,
+    /// Packed hits since algorithm version 3, an envelope before that.
     pub onset: Vec<u8>,
+    /// Since version 4 these three hold five zone lanes: two, two and one.
     pub bass: Vec<u8>,
     pub mid: Vec<u8>,
     pub treble: Vec<u8>,

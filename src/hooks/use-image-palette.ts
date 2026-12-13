@@ -1,17 +1,22 @@
 import { useEffect, useState } from 'react'
 import { appLogger } from '@/lib/app-logger'
+import { ZONE_COUNT, type Rgb, type ZoneColor } from '@/lib/color-zones'
 
-const FALLBACK_PALETTE: ArtworkPalette = { colors: ['#141414', '#202020', '#272727'], accent: null }
+const FALLBACK_PALETTE: ArtworkPalette = { colors: ['#141414', '#202020', '#272727'], hues: [] }
 const SAMPLE_SIZE = 48
 const BUCKET_SIZE = 32
 const MIN_COLOR_DISTANCE = 72
 const MIN_TINT_SAMPLES = Math.ceil(SAMPLE_SIZE ** 2 * 0.02)
 
-type RgbColor = [number, number, number]
+const HUE_BIN = 20
+const MIN_HUE_DISTANCE = 28
+
+type RgbColor = Rgb
 
 interface ArtworkPalette {
   colors: string[]
-  accent: string | null
+  /** Distinct colors of the artwork, strongest first. Empty for a neutral one. */
+  hues: string[]
 }
 
 interface ColorBucket {
@@ -23,13 +28,6 @@ interface ColorBucket {
 
 interface ArtworkColorRange {
   rest: string
-  active: string
-  peak: string
-}
-
-interface ArtworkColorOptions {
-  accentPeak?: string
-  recoveredAccent?: boolean
 }
 
 function colorHue([red, green, blue]: RgbColor): number {
@@ -40,38 +38,53 @@ function colorHue([red, green, blue]: RgbColor): number {
   return (sector * 60 + 360) % 360
 }
 
-/** Keep each hue at its ambient lightness and add chroma on hits. */
-export function artworkColorRange(hex: string, { accentPeak, recoveredAccent }: ArtworkColorOptions = {}): ArtworkColorRange {
+function hslToRgb(hue: number, saturation: number, lightness: number): RgbColor {
+  const chroma = saturation * Math.min(lightness, 1 - lightness)
+  return [0, 8, 4].map((offset) => {
+    const sector = (offset + hue / 30) % 12
+    return Math.round(255 * (lightness - chroma * Math.max(-1, Math.min(sector - 3, 9 - sector, 1))))
+  }) as RgbColor
+}
+
+function toHsl(hex: string) {
   const rgb = [1, 3, 5].map(index => Number.parseInt(hex.slice(index, index + 2), 16) / 255) as RgbColor
   const max = Math.max(...rgb)
   const min = Math.min(...rgb)
   const lightness = (max + min) / 2
   const delta = max - min
-  const saturation = delta === 0 ? 0 : delta / (1 - Math.abs(2 * lightness - 1))
-  const hue = colorHue(rgb)
-  const level = Math.min(0.36, lightness * 0.65)
-  const tone = (value: number, lightness = level) => `hsl(${hue.toFixed(1)} ${(value * 100).toFixed(1)}% ${(lightness * 100).toFixed(1)}%)`
-  const rest = saturation * 0.45
-  if (saturation < 0.05) {
-    return { rest: tone(rest), active: 'transparent', peak: accentPeak ?? 'transparent' }
-  }
+  return { hue: colorHue(rgb), saturation: delta === 0 ? 0 : delta / (1 - Math.abs(2 * lightness - 1)), lightness }
+}
 
-  // HSL at 50% lightness encodes chroma directly for the color-blend layers.
-  // Their blend uses the backdrop's luminosity, so even a dark tint can send
-  // more chroma than its ambient swatch can hold without lifting the backdrop.
-  const chromaRange = 2 * level
-  const restChroma = rest * chromaRange
-  const targetChromaIncrease = 0.10 * Math.min(1, saturation / 0.25)
-  const basePeak = Math.max(Math.min(1, saturation * 1.35 + 0.25) * chromaRange, restChroma + targetChromaIncrease)
-  // Recovered accents only appear in the translucent peak layer. Give muted
-  // ones more chroma there, tapering the boost out for already vivid accents.
-  const peak = basePeak + (recoveredAccent ? Math.max(0, 0.40 - basePeak) * 0.75 : 0)
-  const active = Math.max(Math.min(1, saturation * 1.05 + 0.12) * chromaRange, restChroma + (basePeak - restChroma) * 0.55)
-  return {
-    rest: tone(rest),
-    active: tone(active, 0.5),
-    peak: tone(peak, 0.5),
+/** The calm tone a color lends to the ambient gradient. */
+export function artworkColorRange(hex: string): ArtworkColorRange {
+  const { hue, saturation, lightness } = toHsl(hex)
+  const level = Math.min(0.36, lightness * 0.65)
+  return { rest: `hsl(${hue.toFixed(1)} ${(saturation * 45).toFixed(1)}% ${(level * 100).toFixed(1)}%)` }
+}
+
+/** One color per frequency zone, or null when the artwork has none to give. */
+export function zoneColors(hues: string[]): ZoneColor[] | null {
+  if (hues.length === 0) return null
+  const tones = hues.slice(0, ZONE_COUNT).map(toHsl)
+  // Too few hues: fan out around the strong ones, staying in their family.
+  for (let step = 1; tones.length < ZONE_COUNT; step++) {
+    const source = tones[(step - 1) % Math.min(hues.length, ZONE_COUNT)]
+    const turn = (step % 2 === 1 ? 1 : -1) * 14 * Math.ceil(step / (2 * hues.length))
+    tones.push({ ...source, hue: (source.hue + turn + 360) % 360 })
   }
+  // Walk the color wheel from its widest gap, so the zones read as one gradient.
+  tones.sort((a, b) => a.hue - b.hue)
+  let start = 0
+  let widest = -1
+  for (const [index, tone] of tones.entries()) {
+    const gap = (tone.hue - tones[(index + ZONE_COUNT - 1) % ZONE_COUNT].hue + 360) % 360
+    if (gap > widest) [start, widest] = [index, gap]
+  }
+  return [...tones.slice(start), ...tones.slice(0, start)].map(({ hue, saturation }) => ({
+    // Lightness is the backdrop's. These only carry hue and how much of it.
+    active: hslToRgb(hue, Math.min(0.8, 0.22 + saturation * 0.55), 0.5),
+    peak: hslToRgb(hue, Math.min(1, 0.5 + saturation * 0.6), 0.5),
+  }))
 }
 
 function toHex(value: number): string {
@@ -121,40 +134,32 @@ function shadowTint({ count, shadowSum, chromaSum }: ColorBucket): RgbColor | un
   if (chroma >= Math.max(3, (max + min) * 0.08, chromaSum / count * 0.65)) return average
 }
 
-/** Recover a repeated accent even if larger gray areas take up the ambient palette. */
-function findArtworkAccent(pixels: Uint8ClampedArray, colors: RgbColor[]): string | null {
-  const visibleHues = colors
-    .filter(color => Math.max(...color) - Math.min(...color) >= 16)
-    .map(colorHue)
-  if (visibleHues.length >= 2) return null
-
-  const groups = new Map<number, { sum: RgbColor, count: number, chroma: number }>()
+/** Group pixels by hue, so a small vivid area counts beside a large dull one. */
+export function findArtworkHues(pixels: Uint8ClampedArray): string[] {
+  const bins = Array.from({ length: 360 / HUE_BIN }, () => ({ sum: [0, 0, 0] as RgbColor, count: 0, chroma: 0 }))
   for (let index = 0; index < pixels.length; index += 4) {
     if (pixels[index + 3] < 180) continue
     const color: RgbColor = [pixels[index], pixels[index + 1], pixels[index + 2]]
-    const chroma = Math.max(...color) - Math.min(...color)
-    if (chroma < 12) continue
-    const hue = Math.round(colorHue(color) / 30) % 12 * 30
-    let group = groups.get(hue)
-    if (!group) {
-      group = { sum: [0, 0, 0], count: 0, chroma: 0 }
-      groups.set(hue, group)
-    }
-    for (let channel = 0; channel < 3; channel++) group.sum[channel] += color[channel]
-    group.count++
-    group.chroma += chroma
+    const max = Math.max(...color)
+    const chroma = max - Math.min(...color)
+    // A dark tint counts, gray noise of the same size in a bright area does not.
+    if (chroma < Math.max(6, max * 0.12)) continue
+    const bin = bins[Math.floor(colorHue(color) / HUE_BIN) % bins.length]
+    for (let channel = 0; channel < 3; channel++) bin.sum[channel] += color[channel] * chroma
+    bin.count++
+    bin.chroma += chroma
   }
-  const candidates = [...groups.entries()]
-    .filter(([, group]) => group.count >= MIN_TINT_SAMPLES)
-    .sort((a, b) => b[1].chroma - a[1].chroma)
-  const distinct = candidates.find(([hue]) => visibleHues.every((other) => {
-    const distance = Math.abs(hue - other)
-    return Math.min(distance, 360 - distance) >= 30
-  }))
-  const candidate = distinct ?? candidates[0]
-  if (!candidate) return null
-  const { sum, count } = candidate[1]
-  return rgbToHex(sum.map(value => Math.round(value / count)) as RgbColor)
+  const found: RgbColor[] = []
+  for (const { sum, count, chroma } of [...bins].sort((a, b) => b.chroma - a.chroma)) {
+    if (count < MIN_TINT_SAMPLES / 2 || found.length === ZONE_COUNT) continue
+    const color = sum.map(value => Math.round(value / chroma)) as RgbColor
+    const apart = found.every((other) => {
+      const distance = Math.abs(colorHue(other) - colorHue(color))
+      return Math.min(distance, 360 - distance) >= MIN_HUE_DISTANCE
+    })
+    if (apart) found.push(color)
+  }
+  return found.map(rgbToHex)
 }
 
 function extractPalette(image: HTMLImageElement): ArtworkPalette {
@@ -209,14 +214,12 @@ function extractPalette(image: HTMLImageElement): ArtworkPalette {
   const palette = completeArtworkPalette(selected)
   if (palette.length === 0) return FALLBACK_PALETTE
 
-  return { colors: palette.map(rgbToHex), accent: findArtworkAccent(pixels, selected) }
+  return { colors: palette.map(rgbToHex), hues: findArtworkHues(pixels) }
 }
 
 export function useImagePalette(url: string | null): ArtworkPalette {
-  const [result, setResult] = useState<{
-    url: string
-    palette: ArtworkPalette
-  } | null>(null)
+  const [palette, setPalette] = useState(FALLBACK_PALETTE)
+  if (!url && palette !== FALLBACK_PALETTE) setPalette(FALLBACK_PALETTE)
 
   useEffect(() => {
     if (!url) return
@@ -231,7 +234,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
     image.onload = () => {
       if (cancelled) return
       try {
-        setResult({ url, palette: extractPalette(image) })
+        setPalette(extractPalette(image))
       }
       catch (error) {
         appLogger.warning({
@@ -242,7 +245,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
             errorName: error && typeof error === 'object' && 'name' in error && typeof error.name === 'string' ? error.name : 'Unknown',
           },
         })
-        setResult({ url, palette: FALLBACK_PALETTE })
+        setPalette(FALLBACK_PALETTE)
       }
     }
     image.onerror = () => {
@@ -252,7 +255,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
         title: 'Artwork palette image failed to load',
         description: 'Fullscreen colors are using the neutral fallback because the palette image could not load.',
       })
-      setResult({ url, palette: FALLBACK_PALETTE })
+      setPalette(FALLBACK_PALETTE)
     }
     image.src = url
 
@@ -261,5 +264,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
     }
   }, [url])
 
-  return url && result?.url === url ? result.palette : FALLBACK_PALETTE
+  // Until the next artwork is read, the last colors beat a flash of gray. The
+  // same cover also gets a new URL whenever the window comes back.
+  return palette
 }

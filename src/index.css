@@ -458,54 +458,12 @@
   initial-value: #272727;
 }
 
-@property --fullscreen-top-active {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #202020;
-}
-
-@property --fullscreen-top-peak {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #404040;
-}
-
-@property --fullscreen-center-active {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #202020;
-}
-
-@property --fullscreen-center-peak {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #404040;
-}
-
-@property --fullscreen-bottom-active {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #202020;
-}
-
-@property --fullscreen-bottom-peak {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #404040;
-}
-
 .fullscreen-player {
   isolation: isolate;
   transition:
     --fullscreen-color-one 1.2s ease,
     --fullscreen-color-two 1.2s ease,
-    --fullscreen-color-three 1.2s ease,
-    --fullscreen-top-active 1.2s ease,
-    --fullscreen-top-peak 1.2s ease,
-    --fullscreen-center-active 1.2s ease,
-    --fullscreen-center-peak 1.2s ease,
-    --fullscreen-bottom-active 1.2s ease,
-    --fullscreen-bottom-peak 1.2s ease;
+    --fullscreen-color-three 1.2s ease;
 }
 
 .fullscreen-artwork-backdrop {
@@ -514,15 +472,6 @@
   filter: blur(64px) saturate(1.25);
   opacity: 0.5;
   transform: scale(1.16);
-}
-
-.fullscreen-palette {
-  --fullscreen-bass-energy: 0;
-  --fullscreen-mid-energy: 0;
-  --fullscreen-treble-energy: 0;
-  --fullscreen-bass-spread: 0;
-  --fullscreen-mid-spread: 0;
-  --fullscreen-treble-spread: 0;
 }
 
 .fullscreen-palette::before {
@@ -540,77 +489,43 @@
   animation: fullscreen-palette-drift 28s ease-in-out infinite alternate;
 }
 
-.fullscreen-palette[data-monochrome]::before {
-  --monochrome-energy: max(var(--fullscreen-bass-energy), var(--fullscreen-mid-energy), var(--fullscreen-treble-energy));
-  filter: brightness(calc(1 + var(--monochrome-energy) * 0.18));
-}
-
-/* Blend with the opaque player backdrop so the pulse preserves its luminosity.
-   Only the ambient gradient has its own opacity group. */
-.fullscreen-palette-band {
-  position: absolute;
-  /* Cover maximum 12vh travel plus drift, even at an edge transform origin. */
-  inset: -30%;
-  background: radial-gradient(ellipse 85% 60% at var(--band-origin), var(--band-active), transparent 85%);
-  opacity: calc((0.14 + var(--band-energy) * 0.72) * 0.9);
+/* Blend with the opaque player backdrop, so zones color it and keep its
+   luminosity. The canvases are tiny, and scaling them up softens them. */
+.fullscreen-zones {
   mix-blend-mode: color;
-  transform: translate3d(0, calc(var(--band-spread) * var(--band-direction)), 0) scale(calc(1 + var(--band-spread) * 0.65));
-  animation: fullscreen-color-drift 32s ease-in-out infinite alternate;
 }
 
-.fullscreen-palette-band::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(ellipse 85% 60% at var(--band-origin), var(--band-peak), transparent 85%);
-  opacity: calc(var(--band-energy) * 0.86);
-}
-
-.fullscreen-palette-bottom {
-  --band-energy: var(--fullscreen-bass-energy);
-  --band-spread: var(--fullscreen-bass-spread);
-  --band-active: var(--fullscreen-bottom-active);
-  --band-peak: var(--fullscreen-bottom-peak);
-  --band-origin: 42% 100%;
-  --band-direction: -12vh;
-  transform-origin: 42% 100%;
-}
-
-.fullscreen-palette-center {
-  --band-energy: var(--fullscreen-mid-energy);
-  --band-spread: var(--fullscreen-mid-spread);
-  --band-active: var(--fullscreen-center-active);
-  --band-peak: var(--fullscreen-center-peak);
-  --band-origin: 72% 50%;
-  --band-direction: -2vh;
-  transform-origin: 72% 50%;
-  animation-delay: -11s;
-}
-
-.fullscreen-palette-top {
-  --band-energy: var(--fullscreen-treble-energy);
-  --band-spread: var(--fullscreen-treble-spread);
-  --band-active: var(--fullscreen-top-active);
-  --band-peak: var(--fullscreen-top-peak);
-  --band-origin: 30% 0%;
-  --band-direction: 12vh;
-  transform-origin: 30% 0%;
-  animation-delay: -21s;
+.fullscreen-zone-light {
+  mix-blend-mode: screen;
 }
 
 .fullscreen-art-enter {
   animation: fullscreen-art-enter 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.fullscreen-preparing-enter {
+  animation: fullscreen-preparing-enter 0.6s ease 0.4s both;
+}
+
+.fullscreen-preparing-shimmer {
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.35), transparent);
+  animation: fullscreen-preparing-shimmer 1.8s ease-in-out infinite;
+}
+
+@keyframes fullscreen-preparing-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes fullscreen-preparing-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
 @keyframes fullscreen-palette-drift {
   0% { background-position: 0% 0%; }
   50% { background-position: 100% 35%; }
   100% { background-position: 30% 100%; }
-}
-
-@keyframes fullscreen-color-drift {
-  from { translate: -3% 0; }
-  to { translate: 3% 2%; }
 }
 
 @keyframes fullscreen-art-enter {
@@ -623,7 +538,6 @@
   .animate-glow-pulse,
   .fullscreen-art-enter,
   .fullscreen-palette::before,
-  .fullscreen-palette-band,
   .equalizer span,
   .barbershop-buffer {
     animation: none;

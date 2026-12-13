@@ -3,7 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { appLogger } from '@/lib/app-logger'
-import { artworkColorRange, useImagePalette } from './use-image-palette'
+import { useImagePalette } from './use-image-palette'
 
 vi.mock('@/lib/app-logger', () => ({ appLogger: { warning: vi.fn() } }))
 
@@ -21,8 +21,8 @@ let drawnImage: TestImage
 let pixelRead: ReturnType<typeof vi.fn>
 
 function Palette({ url }: { url: string | null }) {
-  const { colors, accent } = useImagePalette(url)
-  return createElement('output', { 'data-accent': accent ?? undefined }, colors.join(','))
+  const { colors, hues } = useImagePalette(url)
+  return createElement('output', { 'data-hues': hues.join(',') }, colors.join(','))
 }
 
 async function show(url: string | null) {
@@ -86,11 +86,8 @@ describe('artwork palette loading', () => {
 
     const palette = container.textContent!.split(',')
     expect(palette[0]).toBe(expected)
-    expect(palette.map(color => artworkColorRange(color).peak !== 'transparent')).toEqual(
-      Array(3).fill(expected !== '#000000'),
-    )
     if (expected === '#000000') expect(palette).toEqual(Array(3).fill(expected))
-    expect(container.querySelector('output')?.hasAttribute('data-accent')).toBe(false)
+    expect(container.querySelector('output')?.dataset.hues).toBe(expected === '#000000' ? '' : expected)
   })
 
   it('recovers a recurring blue accent behind dominant grays for use on hits', async () => {
@@ -104,13 +101,7 @@ describe('artwork palette loading', () => {
     await act(async () => images[0].onload?.())
 
     expect(container.textContent).toBe('#808080,#202020,#e0e0e0')
-    const accent = container.querySelector('output')?.getAttribute('data-accent')
-    expect(accent).toBe('#6068a3')
-    const accentPeak = artworkColorRange(accent!, { recoveredAccent: true }).peak
-    const tones = artworkColorRange('#808080', { accentPeak })
-    expect(tones.rest).toBe(artworkColorRange('#808080').rest)
-    expect(tones.active).toBe('transparent')
-    expect(tones.peak).toBe(accentPeak)
+    expect(container.querySelector('output')?.dataset.hues).toBe('#6068a3')
   })
 
   it('does not replace the current artwork colors with a stale image load', async () => {
@@ -121,6 +112,18 @@ describe('artwork palette loading', () => {
     await act(async () => images[0].onload?.())
     expect(container.textContent).toBe(current)
     expect(pixelRead).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the last colors until the next artwork is read, but not past one without any', async () => {
+    const fallback = '#141414,#202020,#272727'
+    await show('asset://localhost/cache/cover.jpg')
+    await act(async () => images[0].onload?.())
+    await show('asset://localhost/cache/cover.jpg?thumbnailRevision=1')
+    expect(container.textContent).toBe('#c0e0a0,#ff80c0,#a060a0')
+    await show(null)
+    expect(container.textContent).toBe(fallback)
+    await show('asset://localhost/cache/next.jpg')
+    expect(container.textContent).toBe(fallback)
   })
 
   it('reports blocked pixel access rather than silently hiding extraction failures', async () => {
