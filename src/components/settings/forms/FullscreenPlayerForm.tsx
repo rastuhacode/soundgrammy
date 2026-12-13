@@ -72,7 +72,7 @@ export function FullscreenPlayerForm() {
             Dynamic visuals
           </FieldLegend>
           <FieldDescription className="text-xs">
-            React to the music with artwork movement and colors: bass below, midrange in the center, and high frequencies above. Intensity adapts automatically.
+            React to the music with artwork movement and colors: five frequency zones, from sub-bass at the bottom to the highest sounds on top. Intensity adapts automatically.
           </FieldDescription>
 
           <form.Field name="bounceEnabled">

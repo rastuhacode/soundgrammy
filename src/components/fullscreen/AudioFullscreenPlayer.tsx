@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Minimize2, Music } from 'lucide-react'
 import type { Track } from '@/lib/db'
 import { useCachedThumbnail } from '@/hooks/use-cached-thumbnail'
-import { artworkColorRange, useImagePalette } from '@/hooks/use-image-palette'
+import { artworkColorRange, useImagePalette, zoneColors } from '@/hooks/use-image-palette'
 import { useArtworkBounce } from '@/hooks/use-artwork-bounce'
+import { ZONE_COUNT, type ZoneColor } from '@/lib/color-zones'
 import { formatTime } from '@/lib/format-time'
 import { updateFullscreenWakeLock } from '@/lib/fullscreen-wake-lock'
 import { cn } from '@/lib/utils'
@@ -20,6 +21,8 @@ import { AudioVolume } from '../audio/AudioVolume'
 import { QueueButton } from '../audio/queue/QueueButton'
 
 const CONTROLS_HIDE_DELAY = 3000
+/** A black and white cover pulses in soft light instead of color. */
+const NEUTRAL_ZONES: ZoneColor[] = Array.from({ length: ZONE_COUNT }, () => ({ active: [120, 120, 120], peak: [190, 190, 190] }))
 
 interface AudioFullscreenPlayerProps {
   track: Track
@@ -39,7 +42,7 @@ interface AudioFullscreenPlayerProps {
 
 export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
   const { url, failed, onError } = useCachedThumbnail(props.track.id, { quality: 'high' })
-  const { colors, accent } = useImagePalette(url)
+  const { colors, hues } = useImagePalette(url)
   const exitFullscreen = useFullscreenStore(state => state.exitFullscreen)
   const syncFullscreen = useFullscreenStore(state => state.syncFullscreen)
   const keepDisplayAwake = useFullscreenStore(state => state.keepDisplayAwake)
@@ -47,14 +50,17 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
   const [controlsVisible, setControlsVisible] = useState(true)
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const artworkBounceRef = useRef<HTMLDivElement>(null)
-  const paletteRef = useRef<HTMLDivElement>(null)
-  const accentPeak = accent ? artworkColorRange(accent, { recoveredAccent: true }).peak : undefined
-  const colorRanges = colors.map(color => artworkColorRange(color, { accentPeak }))
+  const zonesRef = useRef<HTMLCanvasElement>(null)
+  const zoneLightRef = useRef<HTMLCanvasElement>(null)
+  const [topColor, centerColor, bottomColor] = colors.map(color => artworkColorRange(color).rest)
+  const chromaticZones = useMemo(() => zoneColors(hues), [hues])
 
   useArtworkBounce({
     trackId: props.track.id,
     elementRef: artworkBounceRef,
-    paletteRef,
+    zonesRef,
+    zoneLightRef,
+    zoneColors: chromaticZones ?? NEUTRAL_ZONES,
     currentTime: props.currentTime,
     isActuallyPlaying: props.isActuallyPlaying,
   })
@@ -119,15 +125,9 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
         !controlsVisible && 'cursor-none',
       )}
       style={{
-        '--fullscreen-color-one': colorRanges[0].rest,
-        '--fullscreen-color-two': colorRanges[1].rest,
-        '--fullscreen-color-three': colorRanges[2].rest,
-        '--fullscreen-top-active': colorRanges[0].active,
-        '--fullscreen-top-peak': colorRanges[0].peak,
-        '--fullscreen-center-active': colorRanges[1].active,
-        '--fullscreen-center-peak': colorRanges[1].peak,
-        '--fullscreen-bottom-active': colorRanges[2].active,
-        '--fullscreen-bottom-peak': colorRanges[2].peak,
+        '--fullscreen-color-one': topColor,
+        '--fullscreen-color-two': centerColor,
+        '--fullscreen-color-three': bottomColor,
       } as React.CSSProperties}
     >
       {url
@@ -140,16 +140,18 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
             />
           )
         : <div className="absolute inset-0 bg-[#141414]" />}
-      <div
-        ref={paletteRef}
+      <div aria-hidden className="fullscreen-palette absolute inset-0" />
+      <canvas
+        ref={zonesRef}
         aria-hidden
-        data-monochrome={colorRanges.every(range => range.peak === 'transparent') || undefined}
-        className="fullscreen-palette absolute inset-0"
-      >
-        <div className="fullscreen-palette-band fullscreen-palette-bottom" />
-        <div className="fullscreen-palette-band fullscreen-palette-center" />
-        <div className="fullscreen-palette-band fullscreen-palette-top" />
-      </div>
+        hidden={!chromaticZones}
+        className="fullscreen-zones absolute inset-0 size-full"
+      />
+      <canvas
+        ref={zoneLightRef}
+        aria-hidden
+        className="fullscreen-zone-light absolute inset-0 size-full"
+      />
       <div className="absolute inset-0 bg-black/45" />
 
       <button

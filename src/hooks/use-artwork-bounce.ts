@@ -1,37 +1,29 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { api } from '@/lib/api'
-import {
-  adaptBounceProfile,
-  bandTransients,
-  bassMotionTarget,
-  bassMotionTiming,
-  decodeProfileLane,
-  followEnergy,
-  onsetDensity,
-  sampleProfileLane,
-  type BounceProfile,
-} from '@/lib/bounce'
+import { RESTING_ZONES, ZONE_COUNT, ZonePainter, type ZoneColor } from '@/lib/color-zones'
+import { decodeHits, decodeProfileLane, followEnergy, steerClock } from '@/lib/bounce'
+import { choreograph, sampleMotion, type Choreography } from '@/lib/bounce-choreography'
 import { useFullscreenStore } from '@/stores/fullscreen-store'
 
-const PROFILE_CROSSFADE_MS = 750
-const PALETTE_BANDS = ['bass', 'mid', 'treble'] as const
-const PALETTE_BLOOM_TIMING = {
-  bass: { attack: 160, release: 880 },
-  mid: { attack: 125, release: 720 },
-  treble: { attack: 90, release: 500 },
-}
-// A gentle high cut across the three analysis bands. These are visual weights,
-// with progressively slower envelopes, rather than a filter on the audio.
-const MID_MOTION_GAIN = 0.33
-const TREBLE_MOTION_GAIN = 0.13
-const BASS_ATTACK_THRESHOLD = 0.20
-const BASS_HANDOFF_DELAY_MS = 550
-const BASS_HANDOFF_RAMP_MS = 850
+const PUNCH_SCALE = 0.085
+const BREATH_SCALE = 0.03
+const LIFT_PERCENT = 1.6
+const TILT_DEGREES = 1.1
+const PROFILE_FADE_MS = 350
+const SEEK_FADE_MS = 110
+const PAUSE_FADE_MS = 280
+/** A frame drawn now is seen about one refresh later. */
+const DISPLAY_LEAD_SECONDS = 0.012
+
+const AT_REST = 'translate3d(0, 0, 0) rotate(0deg) scale(1)'
 
 interface ArtworkBounceOptions {
   trackId: number
   elementRef: RefObject<HTMLDivElement | null>
-  paletteRef: RefObject<HTMLDivElement | null>
+  zonesRef: RefObject<HTMLCanvasElement | null>
+  zoneLightRef: RefObject<HTMLCanvasElement | null>
+  /** One color per zone, lowest first. Keep the array stable between renders. */
+  zoneColors: ZoneColor[]
   currentTime: number
   isActuallyPlaying: boolean
 }
@@ -55,8 +47,11 @@ function usePrefersReducedMotion(): boolean {
 }
 
 export function useArtworkBounce(options: ArtworkBounceOptions) {
-  const { trackId, elementRef, paletteRef, currentTime, isActuallyPlaying } = options
+  const { trackId, elementRef, zonesRef, zoneLightRef, zoneColors, currentTime, isActuallyPlaying } = options
   const timelineRef = useRef({ seconds: currentTime, observedAt: 0, revision: 0, playing: isActuallyPlaying })
+  const painterRef = useRef<ZonePainter | null>(null)
+  const drawingRef = useRef(false)
+  const wakeRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     const previous = timelineRef.current
     const now = performance.now()
@@ -67,20 +62,12 @@ export function useArtworkBounce(options: ArtworkBounceOptions) {
       revision: previous.revision + (Math.abs(currentTime - expected) > 0.5 ? 1 : 0),
       playing: isActuallyPlaying,
     }
+    wakeRef.current?.()
   }, [currentTime, isActuallyPlaying, trackId])
   const enabled = useFullscreenStore(state => state.bounce.enabled)
   const reducedMotion = usePrefersReducedMotion()
-  const [profileState, setProfileState] = useState<{
-    trackId: number
-    profile: BounceProfile
-    loudnessReference: number
-    paletteAccentBoosts: number[]
-    density: Uint8Array
-    bassDensity: Uint8Array
-    transients: Uint8Array[]
-    readyAt: number
-  } | null>(null)
-  const activeProfile = profileState?.trackId === trackId ? profileState : null
+  const [motionState, setMotionState] = useState<{ trackId: number, durationMs: number, motion: Choreography } | null>(null)
+  const active = motionState?.trackId === trackId ? motionState : null
 
   useEffect(() => {
     if (!enabled || reducedMotion) return
@@ -91,21 +78,20 @@ export function useArtworkBounce(options: ArtworkBounceOptions) {
       if (!Number.isFinite(response.frameMs) || response.frameMs <= 0
         || !Number.isFinite(response.durationMs) || response.durationMs <= 0) return
       const loudness = decodeProfileLane(response.loudnessData)
-      const onset = decodeProfileLane(response.onsetData)
-      const bass = decodeProfileLane(response.bassData)
-      const mid = decodeProfileLane(response.midData)
-      const treble = decodeProfileLane(response.trebleData)
-      if (loudness.length === 0 || [onset, bass, mid, treble].some(lane => lane.length !== loudness.length)) return
-      const transients = [bass, mid, treble].map(lane => bandTransients(lane, response.frameMs))
-      const profile = { algorithmVersion: response.algorithmVersion, frameMs: response.frameMs, durationMs: response.durationMs, loudness, onset, bass, mid, treble }
-      setProfileState({
+      // Five lanes, two to a blob: sub and bass, low and high mids, then air.
+      const zones = [response.bassData, response.midData, response.trebleData].flatMap((data) => {
+        const lanes = decodeProfileLane(data)
+        return Array.from({ length: Math.ceil(lanes.length / loudness.length) }, (_, index) => (
+          lanes.subarray(index * loudness.length, (index + 1) * loudness.length)
+        ))
+      })
+      if (loudness.length === 0 || zones.length !== ZONE_COUNT || zones.some(lane => lane.length !== loudness.length)) return
+      const { algorithmVersion, frameMs, durationMs } = response
+      const hits = decodeHits(response.hitData)
+      setMotionState({
         trackId,
-        readyAt: performance.now(),
-        ...adaptBounceProfile(profile, transients),
-        density: onsetDensity(onset, response.frameMs),
-        bassDensity: onsetDensity(transients[0], response.frameMs),
-        transients,
-        profile,
+        durationMs,
+        motion: choreograph({ algorithmVersion, frameMs, durationMs, loudness, hits, zones }),
       })
     }).catch(() => {
       // Analysis is optional. Keep the ambient palette, with no synthetic beats.
@@ -117,123 +103,100 @@ export function useArtworkBounce(options: ArtworkBounceOptions) {
   }, [enabled, reducedMotion, trackId])
 
   useEffect(() => {
+    if (!zonesRef.current || !zoneLightRef.current) return
+    painterRef.current ??= new ZonePainter(zonesRef.current, zoneLightRef.current)
+    painterRef.current.setColors(zoneColors)
+    // A running animation eases into the new colors by itself.
+    if (!drawingRef.current) painterRef.current.paint(RESTING_ZONES)
+  }, [zoneColors, zoneLightRef, zonesRef])
+
+  useEffect(() => {
     const element = elementRef.current
-    const palette = paletteRef.current
-    if (!element || !palette) return
+    if (!element) return
+    const rest = () => {
+      element.style.transform = AT_REST
+      drawingRef.current = false
+    }
     const reset = () => {
-      element.style.transform = 'translate3d(0, 0, 0) scale(1)'
+      rest()
+      painterRef.current?.paint(RESTING_ZONES, performance.now() / 1000)
       element.style.willChange = 'auto'
-      for (const band of PALETTE_BANDS) {
-        palette.style.setProperty(`--fullscreen-${band}-energy`, '0')
-        palette.style.setProperty(`--fullscreen-${band}-spread`, '0')
-      }
     }
     reset()
-    if (!enabled || reducedMotion || !activeProfile) return
+    if (!enabled || reducedMotion || !active) return
 
-    let body = 0
-    let bassImpact = 0
-    let midImpact = 0
-    let trebleImpact = 0
-    let bassQuietMs = 0
-    let upperHandoff = 0
-    const bandBody = [0, 0, 0]
-    const bandPulse = [0, 0, 0]
-    const bandTrail = [0, 0, 0]
-    let revision = timelineRef.current.revision
+    const { motion, durationMs } = active
+    let { revision, seconds: clock } = timelineRef.current
+    let presence = 0
+    let riseMs = PROFILE_FADE_MS
     let lastFrameAt = performance.now()
     let frameId: number | null = null
-    const { profile, loudnessReference, paletteAccentBoosts, density, bassDensity, transients, readyAt } = activeProfile
-    const sample = (lane: Uint8Array, seconds: number) => sampleProfileLane(lane, seconds, profile.frameMs)
     element.style.willChange = 'transform'
 
     const render = (now: number) => {
       const timeline = timelineRef.current
-      const seconds = timeline.seconds + (timeline.playing ? Math.max(0, now - timeline.observedAt) / 1000 : 0)
-      const playing = timeline.playing && seconds < profile.durationMs / 1000
-      const fade = Math.min(1, Math.max(0, (now - readyAt) / PROFILE_CROSSFADE_MS))
-      // A steeper curve separates quieter hits from loud passages. Let near-peak
-      // sections reach full strength without needing an exact peak frame.
-      const nearPeak = playing ? Math.min(1, sample(profile.loudness, seconds) / loudnessReference) : 0
-      const volumeGain = nearPeak ** 4 * fade
-      // The band signals carry the dynamics. Overall loudness only nudges the palette.
-      const paletteGain = (0.82 + 0.18 * nearPeak) * fade
-      const activity = sample(density, seconds)
-      const bassActivity = sample(bassDensity, seconds)
-      const timing = bassMotionTiming(bassActivity)
-      if (revision !== timeline.revision) {
-        // A seek must not carry the previous section's visual energy with it.
-        body = bassImpact = midImpact = trebleImpact = 0
-        bassQuietMs = upperHandoff = 0
-        bandBody.fill(0)
-        bandPulse.fill(0)
-        bandTrail.fill(0)
-        revision = timeline.revision
-      }
       const elapsed = Math.min(50, Math.max(0, now - lastFrameAt))
+      const stalled = now - lastFrameAt > 250
       lastFrameAt = now
-      // Accents carry most of the response. A quieter body and lingering trail
-      // retain the atmosphere without pinning dense masters at full expansion.
-      const paletteRelease = playing ? 1 : 0.3
-      for (const [index, band] of PALETTE_BANDS.entries()) {
-        const level = playing ? sample(profile[band], seconds) * paletteGain : 0
-        const attack = playing ? sample(transients[index], seconds) : 0
-        const accent = (attack + paletteAccentBoosts[index] * nearPeak ** 2 * attack * (1 - attack)) * paletteGain
-        bandBody[index] = followEnergy(bandBody[index], level, elapsed, 120, 700 * paletteRelease)
-        bandPulse[index] = followEnergy(bandPulse[index], accent, elapsed, 14, (180 - activity * 50) * paletteRelease)
-        const bloom = PALETTE_BLOOM_TIMING[band]
-        bandTrail[index] = followEnergy(bandTrail[index], bandPulse[index], elapsed, bloom.attack, bloom.release * paletteRelease)
+      const reported = timeline.seconds + (timeline.playing ? Math.max(0, now - timeline.observedAt) / 1000 : 0)
+      if (revision !== timeline.revision) {
+        // Never let the previous position's pose cross a seek.
+        revision = timeline.revision
+        presence = 0
+        riseMs = SEEK_FADE_MS
+        clock = reported
       }
-      // Kick and bass get the fast movement; upper bands add a softer motion.
-      const bassLevel = playing ? sample(profile.bass, seconds) : 0
-      const midLevel = playing ? sample(profile.mid, seconds) : 0
-      const bassAttack = playing ? sample(transients[0], seconds) : 0
-      const midAttack = playing ? sample(transients[1], seconds) : 0
-      const trebleAttack = playing ? sample(transients[2], seconds) : 0
-      // Sustained bass can stay loud between kicks. Let upper attacks take
-      // over gradually during a gap, then give priority back to the next kick.
-      bassQuietMs = playing && bassAttack < BASS_ATTACK_THRESHOLD
-        ? Math.min(BASS_HANDOFF_DELAY_MS + BASS_HANDOFF_RAMP_MS, bassQuietMs + elapsed)
-        : 0
-      const handoffTarget = Math.max(0, (bassQuietMs - BASS_HANDOFF_DELAY_MS) / BASS_HANDOFF_RAMP_MS)
-      upperHandoff = followEnergy(upperHandoff, handoffTarget, elapsed, 100, 70)
-      body = followEnergy(body, volumeGain * Math.max(bassLevel, midLevel * 0.12), elapsed, 180, 550)
-      bassImpact = followEnergy(bassImpact, bassMotionTarget(volumeGain, bassAttack, bassLevel, bassActivity), elapsed, timing.attackMs, timing.releaseMs)
-      midImpact = followEnergy(midImpact, volumeGain * midAttack * (MID_MOTION_GAIN + 0.27 * upperHandoff), elapsed, 65, 275)
-      trebleImpact = followEnergy(trebleImpact, volumeGain * trebleAttack * (TREBLE_MOTION_GAIN + 0.09 * upperHandoff), elapsed, 95, 330)
-      const impact = bassImpact + (1 - bassImpact) ** 2 * Math.max(midImpact, trebleImpact)
-      // Color registers the hit first; its softer spatial bloom follows. When
-      // the bands overlap, their tails open up the whole field a little more.
-      const spill = Math.min(...bandTrail) * 0.24
-      for (const [index, band] of PALETTE_BANDS.entries()) {
-        const color = bandBody[index] * 0.14 + bandPulse[index] * 0.8 + bandTrail[index] * 0.22
-        // Keep headroom for the strongest hits instead of flattening their peaks.
-        const energy = color - Math.max(0, color - 0.74) * (0.16 / 0.42)
-        const spread = Math.min(1, bandBody[index] * 0.15 + bandPulse[index] * 0.1 + bandTrail[index] + spill)
-        palette.style.setProperty(`--fullscreen-${band}-energy`, energy.toFixed(4))
-        palette.style.setProperty(`--fullscreen-${band}-spread`, spread.toFixed(4))
+      else {
+        clock = stalled ? reported : steerClock(clock, reported, timeline.playing ? elapsed : 0)
       }
-      element.style.transform = `translate3d(0, ${-impact * 6.1}px, 0) scale(${1 + body * 0.02 + impact * 0.055})`
-      if (!document.hidden) frameId = requestAnimationFrame(render)
+      const playing = timeline.playing && clock < durationMs / 1000
+      presence = followEnergy(presence, playing ? 1 : 0, elapsed, riseMs, PAUSE_FADE_MS)
+      if (!playing && presence < 0.002) {
+        // Nothing moves while paused, so stop drawing until playback resumes.
+        presence = 0
+        frameId = null
+        riseMs = PROFILE_FADE_MS
+        painterRef.current?.paint(RESTING_ZONES, now / 1000)
+        rest()
+        return
+      }
+
+      // Hold the end pose while fading, rather than cutting to silence.
+      const { impact, tilt, body, glow, rise } = sampleMotion(motion, Math.min(clock + DISPLAY_LEAD_SECONDS, durationMs / 1000 - 0.05))
+      const punch = impact * presence
+      const scale = 1 + body * presence * BREATH_SCALE + punch * PUNCH_SCALE
+      element.style.transform = `translate3d(0, ${(-punch * LIFT_PERCENT).toFixed(3)}%, 0) rotate(${(tilt * presence * TILT_DEGREES).toFixed(3)}deg) scale(${scale.toFixed(4)})`
+      painterRef.current?.paint(
+        { glow: glow.map(value => value * presence), rise: rise.map(value => value * presence) },
+        now / 1000,
+        elapsed,
+      )
+      frameId = document.hidden ? null : requestAnimationFrame(render)
     }
 
+    const wake = () => {
+      if (document.hidden || frameId !== null || !(timelineRef.current.playing || presence > 0)) return
+      drawingRef.current = true
+      frameId = requestAnimationFrame(render)
+    }
     const onVisibilityChange = () => {
       if (document.hidden) {
         if (frameId !== null) cancelAnimationFrame(frameId)
         frameId = null
       }
-      else if (frameId === null) {
-        lastFrameAt = performance.now()
-        frameId = requestAnimationFrame(render)
+      else {
+        wake()
       }
     }
 
+    wakeRef.current = wake
     document.addEventListener('visibilitychange', onVisibilityChange)
-    if (!document.hidden) frameId = requestAnimationFrame(render)
+    wake()
     return () => {
+      wakeRef.current = null
       document.removeEventListener('visibilitychange', onVisibilityChange)
       if (frameId !== null) cancelAnimationFrame(frameId)
       reset()
     }
-  }, [elementRef, paletteRef, activeProfile, reducedMotion, enabled, trackId])
+  }, [elementRef, active, reducedMotion, enabled, trackId])
 }

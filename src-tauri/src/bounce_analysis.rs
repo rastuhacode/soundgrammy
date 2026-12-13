@@ -21,16 +21,21 @@ use crate::cache;
 use crate::db::TrackBounceProfileRecord;
 use crate::state::AppState;
 
+mod hits;
 mod normalization;
 #[cfg(test)]
 mod tests;
 
-use normalization::{normalize_band, normalize_loudness, normalize_onset, quantize};
+use hits::{fade_leakage, HitDetector, DRUMS, HOP_MS, ZONES};
+use normalization::{normalize_band, normalize_loudness, quantize};
 
-pub const ALGORITHM_VERSION: i64 = 2;
+/// Since version 3 the onset blob holds packed hits (see `hits::pack`). Since
+/// version 4 the band blobs hold the five zone lanes back to back: sub and bass,
+/// low and high mids, then air.
+pub const ALGORITHM_VERSION: i64 = 4;
 pub const FRAME_MS: i64 = 25;
-const FFT_SIZE: usize = 2048;
-const FFT_HOP: usize = 1024;
+const ZONE_COUNT: usize = 5;
+const ZONE_EDGES: [f32; ZONE_COUNT + 1] = [30.0, 100.0, 250.0, 1_000.0, 4_000.0, 16_000.0];
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -44,8 +49,8 @@ pub enum BounceProfileResponse {
         duration_ms: i64,
         #[serde(rename = "loudnessData")]
         loudness_data: String,
-        #[serde(rename = "onsetData")]
-        onset_data: String,
+        #[serde(rename = "hitData")]
+        hit_data: String,
         #[serde(rename = "bassData")]
         bass_data: String,
         #[serde(rename = "midData")]
@@ -64,7 +69,7 @@ impl BounceProfileResponse {
             frame_ms: record.frame_ms,
             duration_ms: record.duration_ms,
             loudness_data: encoder.encode(record.loudness),
-            onset_data: encoder.encode(record.onset),
+            hit_data: encoder.encode(record.onset),
             bass_data: encoder.encode(record.bass),
             mid_data: encoder.encode(record.mid),
             treble_data: encoder.encode(record.treble),
@@ -133,7 +138,7 @@ pub async fn profile_for_track(
         duration_ms: analyzed.duration_ms,
         file_size: track.file_size,
         loudness: analyzed.loudness,
-        onset: analyzed.onset,
+        onset: analyzed.hits,
         bass: analyzed.bass,
         mid: analyzed.mid,
         treble: analyzed.treble,
@@ -148,7 +153,7 @@ pub async fn profile_for_track(
 struct AnalyzedProfile {
     duration_ms: i64,
     loudness: Vec<u8>,
-    onset: Vec<u8>,
+    hits: Vec<u8>,
     bass: Vec<u8>,
     mid: Vec<u8>,
     treble: Vec<u8>,
@@ -307,9 +312,10 @@ struct FeatureExtractor {
     frame_power: f64,
     frame_count: usize,
     power_frames: Vec<f32>,
-    onset_sum: Vec<f32>,
-    onset_count: Vec<u16>,
-    band_power: Vec<[f32; 3]>,
+    fft_size: usize,
+    fft_hop: usize,
+    spectrum_count: Vec<u16>,
+    zone_power: Vec<[f32; ZONE_COUNT]>,
     shelf: Biquad,
     high_pass: Biquad,
     shelf_state: Vec<BiquadState>,
@@ -318,8 +324,9 @@ struct FeatureExtractor {
     fft_window: Vec<f32>,
     fft_buffers: Vec<VecDeque<f32>>,
     fft_scratch: Vec<Complex32>,
-    previous_spectrum: Vec<f32>,
     spectrum: Vec<f32>,
+    drum_hits: HitDetector,
+    zone_hits: HitDetector,
     samples_until_fft: usize,
 }
 
@@ -327,10 +334,12 @@ impl FeatureExtractor {
     fn new(sample_rate: u32, channels: usize) -> Self {
         let sample_rate = sample_rate as usize;
         let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let fft_window = (0..FFT_SIZE)
+        // About 43 ms at common rates, and no coarser in frequency above them.
+        let fft_size = (sample_rate / 24).next_power_of_two().max(256);
+        let fft = planner.plan_fft_forward(fft_size);
+        let fft_window = (0..fft_size)
             .map(|index| {
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * index as f32 / FFT_SIZE as f32).cos()
+                0.5 - 0.5 * (2.0 * std::f32::consts::PI * index as f32 / fft_size as f32).cos()
             })
             .collect();
         Self {
@@ -341,9 +350,10 @@ impl FeatureExtractor {
             frame_power: 0.0,
             frame_count: 0,
             power_frames: Vec::new(),
-            onset_sum: Vec::new(),
-            onset_count: Vec::new(),
-            band_power: Vec::new(),
+            fft_size,
+            fft_hop: (sample_rate * HOP_MS / 1000).max(1),
+            spectrum_count: Vec::new(),
+            zone_power: Vec::new(),
             shelf: Biquad::high_shelf(sample_rate as f32, 1_500.0, 4.0),
             high_pass: Biquad::high_pass(sample_rate as f32, 60.0, 0.5),
             shelf_state: vec![BiquadState::default(); channels],
@@ -351,12 +361,13 @@ impl FeatureExtractor {
             fft,
             fft_window,
             fft_buffers: (0..channels)
-                .map(|_| VecDeque::with_capacity(FFT_SIZE * 2))
+                .map(|_| VecDeque::with_capacity(fft_size * 2))
                 .collect(),
-            fft_scratch: vec![Complex32::default(); FFT_SIZE],
-            previous_spectrum: vec![0.0; FFT_SIZE / 2],
-            spectrum: vec![0.0; FFT_SIZE / 2],
-            samples_until_fft: FFT_SIZE,
+            fft_scratch: vec![Complex32::default(); fft_size],
+            spectrum: vec![0.0; fft_size / 2],
+            drum_hits: HitDetector::new(DRUMS, sample_rate, fft_size),
+            zone_hits: HitDetector::new(ZONES, sample_rate, fft_size),
+            samples_until_fft: fft_size,
         }
     }
 
@@ -380,12 +391,11 @@ impl FeatureExtractor {
                 buffer.push_back(*sample);
             }
             self.samples_until_fft = self.samples_until_fft.saturating_sub(1);
-            if self.samples_until_fft == 0 && self.fft_buffers[0].len() >= FFT_SIZE {
-                self.compute_flux();
-                let hop = FFT_HOP.min(self.frame_samples);
-                self.samples_until_fft = hop;
+            if self.samples_until_fft == 0 && self.fft_buffers[0].len() >= self.fft_size {
+                self.compute_spectrum();
+                self.samples_until_fft = self.fft_hop;
                 for buffer in &mut self.fft_buffers {
-                    buffer.drain(..hop);
+                    buffer.drain(..self.fft_hop);
                 }
             }
 
@@ -405,56 +415,49 @@ impl FeatureExtractor {
         self.frame_count = 0;
     }
 
-    fn compute_flux(&mut self) {
+    fn compute_spectrum(&mut self) {
         self.spectrum.fill(0.0);
-        for buffer in &self.fft_buffers {
-            for (index, value) in buffer.iter().take(FFT_SIZE).enumerate() {
-                self.fft_scratch[index] = Complex32::new(*value * self.fft_window[index], 0.0);
+        // Two real channels share one complex transform. Their cross terms cancel
+        // in the sum of mirrored bins, which leaves exactly the summed power.
+        for pair in self.fft_buffers.chunks(2) {
+            let right = pair.get(1);
+            for (index, left) in pair[0].iter().take(self.fft_size).enumerate() {
+                self.fft_scratch[index] =
+                    Complex32::new(*left, right.map_or(0.0, |buffer| buffer[index]))
+                        * self.fft_window[index];
             }
             self.fft.process(&mut self.fft_scratch);
-            for (power, bin) in self.spectrum.iter_mut().zip(&self.fft_scratch) {
-                *power += bin.norm_sqr() / self.channels as f32;
+            for (index, power) in self.spectrum.iter_mut().enumerate().skip(1) {
+                *power += 0.5
+                    * (self.fft_scratch[index].norm_sqr()
+                        + self.fft_scratch[self.fft_size - index].norm_sqr())
+                    / self.channels as f32;
             }
         }
-        let hz_per_bin = self.sample_rate as f32 / FFT_SIZE as f32;
-        let mut flux = 0.0;
-        let mut bands = [0.0; 3];
-        for index in 1..FFT_SIZE / 2 {
+        let hz_per_bin = self.sample_rate as f32 / self.fft_size as f32;
+        self.drum_hits.push(&self.spectrum);
+        self.zone_hits.push(&self.spectrum);
+        let mut zones = [0.0; ZONE_COUNT];
+        for index in 1..self.fft_size / 2 {
             let frequency = index as f32 * hz_per_bin;
-            if !(20.0..=16_000.0).contains(&frequency) {
+            let Some(zone) = ZONE_EDGES
+                .windows(2)
+                .position(|edge| (edge[0]..edge[1]).contains(&frequency))
+            else {
                 continue;
-            }
-            let band = if frequency < 250.0 {
-                0
-            } else if frequency < 2_500.0 {
-                1
-            } else {
-                2
             };
             // Hann-window power, scaled back into the sample-power domain.
-            bands[band] += self.spectrum[index] * 16.0 / (3.0 * (FFT_SIZE * FFT_SIZE) as f32);
-            let magnitude = self.spectrum[index].sqrt().ln_1p();
-            let delta = (magnitude - self.previous_spectrum[index]).max(0.0);
-            let weight = if frequency < 180.0 {
-                1.2
-            } else if frequency < 2_500.0 {
-                1.0
-            } else {
-                0.75
-            };
-            flux += delta * weight;
-            self.previous_spectrum[index] = magnitude;
+            zones[zone] +=
+                self.spectrum[index] * 16.0 / (3.0 * (self.fft_size * self.fft_size) as f32);
         }
-        let sample_position = self.total_frames.saturating_sub(FFT_SIZE / 2);
+        let sample_position = self.total_frames.saturating_sub(self.fft_size / 2);
         let profile_index = sample_position / self.frame_samples;
-        if self.onset_sum.len() <= profile_index {
-            self.onset_sum.resize(profile_index + 1, 0.0);
-            self.onset_count.resize(profile_index + 1, 0);
-            self.band_power.resize(profile_index + 1, [0.0; 3]);
+        if self.spectrum_count.len() <= profile_index {
+            self.spectrum_count.resize(profile_index + 1, 0);
+            self.zone_power.resize(profile_index + 1, [0.0; ZONE_COUNT]);
         }
-        self.onset_sum[profile_index] += flux;
-        self.onset_count[profile_index] = self.onset_count[profile_index].saturating_add(1);
-        for (output, power) in self.band_power[profile_index].iter_mut().zip(bands) {
+        self.spectrum_count[profile_index] = self.spectrum_count[profile_index].saturating_add(1);
+        for (output, power) in self.zone_power[profile_index].iter_mut().zip(zones) {
             *output += power;
         }
     }
@@ -465,36 +468,30 @@ impl FeatureExtractor {
             anyhow::bail!("decoded track contains no samples");
         }
         let frame_count = self.power_frames.len();
-        let mut raw_onset = vec![0.0; frame_count];
-        for (index, output) in raw_onset.iter_mut().enumerate() {
-            if let Some(count) = self
-                .onset_count
-                .get(index)
-                .copied()
-                .filter(|count| *count > 0)
-            {
-                *output = self.onset_sum[index] / count as f32;
-            }
-        }
         let loudness = normalize_loudness(&self.power_frames);
-        let onset = normalize_onset(&raw_onset, &self.power_frames);
-        let [bass, mid, treble] = [0, 1, 2].map(|band| {
+        let ms_per_sample = 1000.0 / self.sample_rate as f32;
+        let first_center_ms = (self.fft_size / 2) as f32 * ms_per_sample;
+        let hop_ms = self.fft_hop as f32 * ms_per_sample;
+        let zones = [0, 1, 2, 3, 4].map(|zone| {
             let power: Vec<f32> = (0..frame_count)
                 .map(|index| {
-                    self.band_power.get(index).map_or(0.0, |bands| {
-                        bands[band] / self.onset_count[index].max(1) as f32
+                    self.zone_power.get(index).map_or(0.0, |zones| {
+                        zones[zone] / self.spectrum_count[index].max(1) as f32
                     })
                 })
                 .collect();
             quantize(&normalize_band(&power, &self.power_frames))
         });
+        let mut hits = self.drum_hits.finish(first_center_ms, hop_ms);
+        let zone_hits = self.zone_hits.finish(first_center_ms, hop_ms);
+        hits.extend(fade_leakage(zone_hits, &zones, FRAME_MS as u32));
         Ok(AnalyzedProfile {
             duration_ms: ((self.total_frames as u128 * 1000) / self.sample_rate as u128) as i64,
             loudness: quantize(&loudness),
-            onset: quantize(&onset),
-            bass,
-            mid,
-            treble,
+            hits: hits::pack(hits),
+            bass: zones[..2].concat(),
+            mid: zones[2..4].concat(),
+            treble: zones[4].clone(),
         })
     }
 }

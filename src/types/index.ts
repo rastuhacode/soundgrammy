@@ -186,7 +186,7 @@ export type BounceProfileResponse
     frameMs: number
     durationMs: number
     loudnessData: string
-    onsetData: string
+    hitData: string
     bassData: string
     midData: string
     trebleData: string

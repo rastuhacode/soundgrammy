@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use super::FRAME_MS;
 
 /// Track-relative contrast with a slow local reference. A minimum dB span keeps
@@ -53,45 +51,7 @@ pub(super) fn normalize_band(power: &[f32], broadband: &[f32]) -> Vec<f32> {
     values
 }
 
-pub(super) fn normalize_onset(onset: &[f32], power: &[f32]) -> Vec<f32> {
-    let radius = (500 / FRAME_MS) as usize;
-    let peak_power = power.iter().copied().fold(0.0_f32, f32::max);
-    let mut residual = vec![0.0; onset.len()];
-    for index in 0..onset.len() {
-        let start = index.saturating_sub(radius);
-        let end = (index + radius + 1).min(onset.len());
-        let mut local = onset[start..end].to_vec();
-        local.sort_by(f32::total_cmp);
-        residual[index] = (onset[index] - percentile(&local, 0.5)).max(0.0);
-        if power.get(index).copied().unwrap_or(0.0) < (peak_power * 1.0e-5).max(1.0e-12) {
-            residual[index] = 0.0;
-        }
-    }
-    let mut positive: Vec<f32> = residual.iter().copied().filter(|v| *v > 1.0e-9).collect();
-    if positive.is_empty() {
-        return residual;
-    }
-    positive.sort_by(f32::total_cmp);
-    let ceiling = percentile(&positive, 0.95).max(1.0e-9);
-    let mut window = VecDeque::new();
-    let mut sum = 0.0;
-    let window_frames = (2_000 / FRAME_MS) as usize;
-    residual
-        .iter()
-        .map(|value| {
-            let normalized = (*value / ceiling).clamp(0.0, 1.0);
-            window.push_back(normalized);
-            sum += normalized;
-            if window.len() > window_frames {
-                sum -= window.pop_front().unwrap_or(0.0);
-            }
-            // Dense percussion spends less time at the ceiling than isolated hits.
-            normalized / (1.0 + 0.8 * sum / window.len() as f32)
-        })
-        .collect()
-}
-
-fn percentile(sorted: &[f32], q: f32) -> f32 {
+pub(super) fn percentile(sorted: &[f32], q: f32) -> f32 {
     sorted
         .get(((sorted.len().saturating_sub(1)) as f32 * q).round() as usize)
         .copied()
