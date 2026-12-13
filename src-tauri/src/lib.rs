@@ -77,7 +77,7 @@ pub fn run() {
             std::fs::create_dir_all(&cache_dir)?;
 
             #[cfg(all(debug_assertions, desktop))]
-            dev_keyring::initialize_store(&data_dir)?;
+            dev_keyring::initialize_store(session::credential_namespace(), &data_dir)?;
 
             #[cfg(target_os = "android")]
             session::repair_android_restored_session(&data_dir)?;
