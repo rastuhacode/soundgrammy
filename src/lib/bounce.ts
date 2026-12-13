@@ -14,7 +14,6 @@ export interface BounceHit {
 }
 
 export interface BounceProfile {
-  algorithmVersion: number
   frameMs: number
   durationMs: number
   loudness: Uint8Array
@@ -51,7 +50,8 @@ export function decodeProfileLane(encoded: string): Uint8Array {
 }
 
 const HIT_RECORD_BYTES = 6
-const HIT_BANDS = 8
+/** Three drum bands, then five color zones. */
+export const HIT_BANDS = 8
 
 /** Little-endian records written by the Rust analyzer: time in ms, band, strength. */
 export function decodeHits(encoded: string): BounceHit[] {

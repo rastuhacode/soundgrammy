@@ -21,6 +21,9 @@ export function BounceProgress({ trackId, status, colors }: BounceProgressProps)
   const [downloads] = useState(() => !useCacheStore.getState().isCached(trackId))
   const cached = useCacheStore(state => state.cachedIds.has(trackId))
   const downloaded = useCacheStore(state => state.progressById.get(trackId))
+  const [reached, setReached] = useState(0)
+  // A finished download drops its ratio a moment before the track counts as cached.
+  if (downloaded !== undefined && downloaded > reached) setReached(downloaded)
   const [analyzed, setAnalyzed] = useState(0)
   const preparing = status === 'preparing'
 
@@ -42,7 +45,7 @@ export function BounceProgress({ trackId, status, colors }: BounceProgressProps)
     }
   }, [preparing, trackId])
 
-  const download = cached || analyzed > 0 ? 1 : downloaded ?? 0
+  const download = cached || analyzed > 0 ? 1 : reached
   const progress = status === 'ready'
     ? 1
     : downloads ? download * DOWNLOAD_SHARE + analyzed * (1 - DOWNLOAD_SHARE) : analyzed

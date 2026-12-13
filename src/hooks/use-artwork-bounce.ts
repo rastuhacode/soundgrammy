@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
+import { usePrefersReducedMotion } from '@/hooks/use-prefers-reduced-motion'
 import { api } from '@/lib/api'
 import { AREA_COUNT, RESTING_ZONES, ZONE_COUNT, ZonePainter, type ZoneColor } from '@/lib/color-zones'
 import { decodeHits, decodeProfileLane, followEnergy, steerClock } from '@/lib/bounce'
@@ -40,29 +41,12 @@ interface ArtworkBounceOptions {
   isActuallyPlaying: boolean
 }
 
-function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(() => (
-    typeof window !== 'undefined'
-    && typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  ))
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return
-    const query = window.matchMedia('(prefers-reduced-motion: reduce)')
-    const update = () => setReduced(query.matches)
-    query.addEventListener('change', update)
-    return () => query.removeEventListener('change', update)
-  }, [])
-
-  return reduced
-}
-
 function readMotion(response: BounceProfileResponse): Omit<ProfileMotion, 'trackId'> | null {
   if (response.status !== 'ready') return null
-  const { algorithmVersion, frameMs, durationMs } = response
+  const { frameMs, durationMs } = response
   if (!Number.isFinite(frameMs) || frameMs <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) return null
   const loudness = decodeProfileLane(response.loudnessData)
+  if (loudness.length === 0) return null
   // Five lanes, two to a blob: sub and bass, low and high mids, then air.
   const zones = [response.bassData, response.midData, response.trebleData].flatMap((data) => {
     const lanes = decodeProfileLane(data)
@@ -70,9 +54,9 @@ function readMotion(response: BounceProfileResponse): Omit<ProfileMotion, 'track
       lanes.subarray(index * loudness.length, (index + 1) * loudness.length)
     ))
   })
-  if (loudness.length === 0 || zones.length !== ZONE_COUNT || zones.some(lane => lane.length !== loudness.length)) return null
+  if (zones.length !== ZONE_COUNT || zones.some(lane => lane.length !== loudness.length)) return null
   const hits = decodeHits(response.hitData)
-  return { durationMs, motion: choreograph({ algorithmVersion, frameMs, durationMs, loudness, hits, zones }) }
+  return { durationMs, motion: choreograph({ frameMs, durationMs, loudness, hits, zones }) }
 }
 
 export function useArtworkBounce(options: ArtworkBounceOptions): BounceStatus {
@@ -103,8 +87,10 @@ export function useArtworkBounce(options: ArtworkBounceOptions): BounceStatus {
     ? 'off'
     : active ? 'ready' : failedTrackId === trackId ? 'unavailable' : 'preparing'
 
+  const loaded = active !== null
   useEffect(() => {
-    if (!enabled || reducedMotion) return
+    // Motion for this track outlives the switch, so turning it on again is instant.
+    if (!enabled || reducedMotion || loaded) return
     let current = true
 
     api.getTrackBounceProfile(trackId).then((response) => {
@@ -121,7 +107,7 @@ export function useArtworkBounce(options: ArtworkBounceOptions): BounceStatus {
       current = false
       setFailedTrackId(null)
     }
-  }, [enabled, reducedMotion, trackId])
+  }, [enabled, loaded, reducedMotion, trackId])
 
   useEffect(() => {
     if (!zonesRef.current || !zoneLightRef.current) return

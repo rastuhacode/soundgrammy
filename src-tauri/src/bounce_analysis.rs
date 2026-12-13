@@ -16,7 +16,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use crate::cache;
 use crate::db::TrackBounceProfileRecord;
@@ -32,8 +32,8 @@ use normalization::{normalize_band, normalize_loudness, quantize};
 
 /// Since version 3 the onset blob holds packed hits (see `hits::pack`). Since
 /// version 4 the band blobs hold the five zone lanes back to back: sub and bass,
-/// low and high mids, then air.
-pub const ALGORITHM_VERSION: i64 = 4;
+/// low and high mids, then air. Version 5 keeps them aligned at 44.1 kHz.
+pub const ALGORITHM_VERSION: i64 = 5;
 pub const FRAME_MS: i64 = 25;
 const PROGRESS_STEP: f32 = 0.02;
 const ZONE_COUNT: usize = 5;
@@ -128,16 +128,23 @@ pub async fn profile_for_track(
     if state.bounce_requested_track.load(Ordering::Relaxed) != track_id {
         return BounceProfileResponse::Unavailable;
     }
-    let emitter = app.clone();
+    let worker = app.clone();
     let seconds = track.duration;
     let result = tauri::async_runtime::spawn_blocking(move || {
-        analyze_file(&path, seconds, |progress| {
-            let _ = emitter.emit("bounce:progress", BounceProgress { track_id, progress });
-        })
+        let state = worker.state::<AppState>();
+        analyze_file(
+            &path,
+            seconds,
+            |progress| {
+                let _ = worker.emit("bounce:progress", BounceProgress { track_id, progress });
+            },
+            || state.bounce_requested_track.load(Ordering::Relaxed) == track_id,
+        )
     })
     .await;
     let analyzed = match result {
-        Ok(Ok(profile)) => profile,
+        Ok(Ok(Some(profile))) => profile,
+        Ok(Ok(None)) => return BounceProfileResponse::Unavailable,
         Ok(Err(error)) => {
             tracing::warn!(track_id, "bounce profile analysis failed: {error}");
             return BounceProfileResponse::Unavailable;
@@ -176,11 +183,14 @@ struct AnalyzedProfile {
     treble: Vec<u8>,
 }
 
+/// Returns nothing once the track is no longer wanted, so a skipped mix does not
+/// hold up the next track.
 fn analyze_file(
     path: &Path,
     seconds: Option<i64>,
     mut on_progress: impl FnMut(f32),
-) -> anyhow::Result<AnalyzedProfile> {
+    is_wanted: impl Fn() -> bool,
+) -> anyhow::Result<Option<AnalyzedProfile>> {
     let file = Box::new(File::open(path)?);
     let stream = MediaSourceStream::new(file, Default::default());
     let mut hint = Hint::new();
@@ -232,6 +242,9 @@ fn analyze_file(
     if is_opus {
         let mut decoder = ruopus::OpusDecoder::new(channels);
         while let Some(packet) = format.next_packet()? {
+            if !is_wanted() {
+                return Ok(None);
+            }
             if packet.track_id != track_id {
                 continue;
             }
@@ -257,6 +270,9 @@ fn analyze_file(
                 }
                 Err(error) => return Err(error.into()),
             };
+            if !is_wanted() {
+                return Ok(None);
+            }
             if packet.track_id != track_id {
                 continue;
             }
@@ -274,7 +290,7 @@ fn analyze_file(
         }
     }
 
-    extractor.finish()
+    extractor.finish().map(Some)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -341,7 +357,6 @@ impl Biquad {
 struct FeatureExtractor {
     sample_rate: usize,
     channels: usize,
-    frame_samples: usize,
     total_frames: usize,
     frame_power: f64,
     frame_count: usize,
@@ -379,7 +394,6 @@ impl FeatureExtractor {
         Self {
             sample_rate,
             channels,
-            frame_samples: (sample_rate * FRAME_MS as usize / 1000).max(1),
             total_frames: 0,
             frame_power: 0.0,
             frame_count: 0,
@@ -433,10 +447,16 @@ impl FeatureExtractor {
                 }
             }
 
-            if self.frame_count == self.frame_samples {
+            if self.profile_frame(self.total_frames) > self.power_frames.len() {
                 self.flush_power_frame();
             }
         }
+    }
+
+    /// Derived from the position every time. A frame is rarely a whole number of
+    /// samples, and a rounded length would drift away from the hits.
+    fn profile_frame(&self, sample_position: usize) -> usize {
+        (sample_position as u64 * 1000 / (FRAME_MS as u64 * self.sample_rate as u64)) as usize
     }
 
     fn flush_power_frame(&mut self) {
@@ -485,7 +505,7 @@ impl FeatureExtractor {
                 self.spectrum[index] * 16.0 / (3.0 * (self.fft_size * self.fft_size) as f32);
         }
         let sample_position = self.total_frames.saturating_sub(self.fft_size / 2);
-        let profile_index = sample_position / self.frame_samples;
+        let profile_index = self.profile_frame(sample_position);
         if self.spectrum_count.len() <= profile_index {
             self.spectrum_count.resize(profile_index + 1, 0);
             self.zone_power.resize(profile_index + 1, [0.0; ZONE_COUNT]);

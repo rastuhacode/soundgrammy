@@ -218,10 +218,8 @@ function extractPalette(image: HTMLImageElement): ArtworkPalette {
 }
 
 export function useImagePalette(url: string | null): ArtworkPalette {
-  const [result, setResult] = useState<{
-    url: string
-    palette: ArtworkPalette
-  } | null>(null)
+  const [palette, setPalette] = useState(FALLBACK_PALETTE)
+  if (!url && palette !== FALLBACK_PALETTE) setPalette(FALLBACK_PALETTE)
 
   useEffect(() => {
     if (!url) return
@@ -236,7 +234,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
     image.onload = () => {
       if (cancelled) return
       try {
-        setResult({ url, palette: extractPalette(image) })
+        setPalette(extractPalette(image))
       }
       catch (error) {
         appLogger.warning({
@@ -247,7 +245,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
             errorName: error && typeof error === 'object' && 'name' in error && typeof error.name === 'string' ? error.name : 'Unknown',
           },
         })
-        setResult({ url, palette: FALLBACK_PALETTE })
+        setPalette(FALLBACK_PALETTE)
       }
     }
     image.onerror = () => {
@@ -257,7 +255,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
         title: 'Artwork palette image failed to load',
         description: 'Fullscreen colors are using the neutral fallback because the palette image could not load.',
       })
-      setResult({ url, palette: FALLBACK_PALETTE })
+      setPalette(FALLBACK_PALETTE)
     }
     image.src = url
 
@@ -266,5 +264,7 @@ export function useImagePalette(url: string | null): ArtworkPalette {
     }
   }, [url])
 
-  return url && result?.url === url ? result.palette : FALLBACK_PALETTE
+  // Until the next artwork is read, the last colors beat a flash of gray. The
+  // same cover also gets a new URL whenever the window comes back.
+  return palette
 }

@@ -9,7 +9,6 @@ function profile(hits: BounceHit[], levels: { loudness?: (seconds: number) => nu
     Uint8Array.from({ length: SECONDS * 40 }, (_, index) => Math.round(255 * level(index / 40)))
   )
   return {
-    algorithmVersion: 3,
     frameMs: 25,
     durationMs: SECONDS * 1000,
     hits: [...hits].sort((a, b) => a.timeMs - b.timeMs),

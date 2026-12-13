@@ -5,7 +5,7 @@
  * attack instead of chasing it, and its size depends on the section around it.
  * Curves are pure functions of playback time. Seeking needs no state to reset.
  */
-import { followEnergy, sampleProfileLane, type BounceHit, type BounceProfile } from '@/lib/bounce'
+import { followEnergy, HIT_BANDS, sampleProfileLane, type BounceHit, type BounceProfile } from '@/lib/bounce'
 import { AREA_COUNT } from '@/lib/color-zones'
 
 export const MOTION_STEP_MS = 10
@@ -98,8 +98,7 @@ export function findPulse(hits: BounceHit[], durationMs: number): { periodMs: nu
 /** Favor hits that repeat with the groove over one-off noise between beats. */
 function emphasizeGroove(hits: BounceHit[], durationMs: number, { periodMs, confidence }: ReturnType<typeof findPulse>): BounceHit[] {
   if (confidence === 0) return hits
-  const bands = Math.max(0, ...hits.map(hit => hit.band)) + 1
-  const grid = Array.from({ length: bands }, () => new Float32Array(Math.ceil(durationMs / MOTION_STEP_MS) + 1))
+  const grid = Array.from({ length: HIT_BANDS }, () => new Float32Array(Math.ceil(durationMs / MOTION_STEP_MS) + 1))
   for (const hit of hits) {
     const center = Math.round(hit.timeMs / MOTION_STEP_MS)
     for (let index = Math.max(0, center - 3); index <= Math.min(grid[0].length - 1, center + 3); index++) {

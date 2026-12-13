@@ -55,13 +55,16 @@ describe('BounceProgress', () => {
       await act(async () => useCacheStore.getState().setProgress(7, ratio))
       steps.push(percent())
     }
-    await act(async () => useCacheStore.setState({ cachedIds: new Set([7]), progressById: new Map() }))
+    // The store forgets the ratio before the finished file is announced.
+    await act(async () => useCacheStore.getState().clearProgress(7))
+    steps.push(percent())
+    await act(async () => useCacheStore.getState().markCached([7]))
     steps.push(percent())
     await analyzed({ trackId: 7, progress: 0.5 })
     steps.push(percent())
     await show('ready')
     steps.push(percent())
-    expect(steps).toEqual([0, 20, 80, 80, 90, 100])
+    expect(steps).toEqual([0, 20, 80, 80, 80, 90, 100])
   })
 
   it('stops listening and hides once it is done', async () => {
@@ -73,6 +76,17 @@ describe('BounceProgress', () => {
 })
 
 describe('BounceSwitch', () => {
+  it('explains itself when the system asks for less motion', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+    useFullscreenStore.setState({ bounce: { enabled: true } })
+    await act(async () => root.render(createElement(BounceSwitch)))
+    const control = container.querySelector<HTMLElement>('[role=switch]')!
+    expect(control.getAttribute('aria-checked')).toBe('false')
+    expect(control.title).toContain('reduce motion')
+    await act(async () => control.click())
+    expect(useFullscreenStore.getState().bounce.enabled).toBe(true)
+  })
+
   it('turns dynamic visuals on and off', async () => {
     useFullscreenStore.setState({ bounce: { enabled: false } })
     await act(async () => root.render(createElement(BounceSwitch)))

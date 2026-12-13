@@ -56,7 +56,7 @@ function encodeHits(hits: { timeMs: number, band: number, strength?: number }[])
 /** Ten seconds with a kick every half second, in the artwork and in the sub zone. */
 function ready(hits = Array.from({ length: 40 }, (_, index) => ({ timeMs: (index >> 1) * 500, band: index % 2 * 3 }))): Extract<BounceProfileResponse, { status: 'ready' }> {
   const lane = (value: number, count = 1) => encode(new Uint8Array(400 * count).fill(value))
-  return { status: 'ready', algorithmVersion: 3, frameMs: 25, durationMs: 10_000, loudnessData: lane(220), hitData: encodeHits(hits), bassData: lane(0, 2), midData: lane(0, 2), trebleData: lane(0) }
+  return { status: 'ready', algorithmVersion: 5, frameMs: 25, durationMs: 10_000, loudnessData: lane(220), hitData: encodeHits(hits), bassData: lane(0, 2), midData: lane(0, 2), trebleData: lane(0) }
 }
 
 async function mount(props = {}) {
@@ -154,6 +154,14 @@ describe('fullscreen dynamic lifecycle', () => {
     expect(glow(0)).toBe(0)
     expect(painted.frame).toBe(RESTING_ZONES)
     expect(frames.size).toBe(0)
+  })
+
+  it('picks up at once when switched back on, without analyzing again', async () => {
+    await mount()
+    await act(async () => useFullscreenStore.getState().setBounceEnabled(false))
+    await act(async () => useFullscreenStore.getState().setBounceEnabled(true))
+    expect(status).toBe('ready')
+    expect(api.getTrackBounceProfile).toHaveBeenCalledOnce()
   })
 
   it('keeps artwork stationary while analysis is unavailable', async () => {

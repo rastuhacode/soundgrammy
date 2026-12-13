@@ -114,6 +114,18 @@ describe('artwork palette loading', () => {
     expect(pixelRead).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the last colors until the next artwork is read, but not past one without any', async () => {
+    const fallback = '#141414,#202020,#272727'
+    await show('asset://localhost/cache/cover.jpg')
+    await act(async () => images[0].onload?.())
+    await show('asset://localhost/cache/cover.jpg?thumbnailRevision=1')
+    expect(container.textContent).toBe('#c0e0a0,#ff80c0,#a060a0')
+    await show(null)
+    expect(container.textContent).toBe(fallback)
+    await show('asset://localhost/cache/next.jpg')
+    expect(container.textContent).toBe(fallback)
+  })
+
   it('reports blocked pixel access rather than silently hiding extraction failures', async () => {
     pixelRead.mockImplementation(() => {
       throw new DOMException('Tainted canvas', 'SecurityError')

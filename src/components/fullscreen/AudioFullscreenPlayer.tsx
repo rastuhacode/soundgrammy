@@ -147,8 +147,10 @@ export function AudioFullscreenPlayer(props: AudioFullscreenPlayerProps) {
       <canvas
         ref={zonesRef}
         aria-hidden
-        hidden={!chromaticZones}
-        className="fullscreen-zones absolute inset-0 size-full"
+        className={cn(
+          'fullscreen-zones absolute inset-0 size-full transition-opacity duration-700',
+          !chromaticZones && 'opacity-0',
+        )}
       />
       <canvas
         ref={zoneLightRef}

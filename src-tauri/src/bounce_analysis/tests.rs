@@ -52,6 +52,40 @@ fn silence_is_zero_and_short_input_is_safe() {
     assert!(profile.hits.is_empty());
 }
 
+/// 25 ms are not a whole number of samples at 44.1 kHz and its fractions. Rounding
+/// them drifts the levels away from the hits, which then look like leakage and
+/// disappear. A quarter of the rate shows it four times sooner.
+#[test]
+fn hits_and_levels_stay_together_when_frames_are_not_whole_samples() {
+    let sample_rate = 11_025;
+    let minutes = 3;
+    let mut extractor = FeatureExtractor::new(sample_rate as u32, 1);
+    let mut noise = 1_u32;
+    for half_second in 0..minutes * 120 {
+        let samples: Vec<f32> = (0..sample_rate / 2)
+            .map(|index| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let seconds = (half_second * sample_rate / 2 + index) as f32 / sample_rate as f32;
+                let pad = 0.1 * (2.0 * std::f32::consts::PI * 220.0 * seconds.fract()).sin();
+                let burst = if index < sample_rate / 50 { 0.5 } else { 0.0 };
+                pad + burst * (noise as f32 / u32::MAX as f32 - 0.5)
+            })
+            .collect();
+        extractor.push_interleaved(&samples);
+    }
+    let profile = extractor.finish().unwrap();
+    assert_eq!(profile.loudness.len(), minutes * 60 * 40);
+    let mut per_minute = vec![0; minutes];
+    for hit in profile.hits.chunks(6).filter(|hit| hit[4] == 7) {
+        let time_ms = u32::from_le_bytes([hit[0], hit[1], hit[2], hit[3]]);
+        per_minute[time_ms as usize / 60_000] += 1;
+    }
+    assert!(
+        per_minute.iter().all(|count| *count >= 115),
+        "{per_minute:?}"
+    );
+}
+
 #[test]
 fn analysis_reports_steady_progress_up_to_the_end() {
     let samples = sine(0.5, 220.0, 4.0);
@@ -73,12 +107,14 @@ fn analysis_reports_steady_progress_up_to_the_end() {
     std::fs::write(&path, wav).unwrap();
 
     let mut steps = Vec::new();
-    let profile = analyze_file(&path, Some(4), |progress| steps.push(progress));
+    let profile = analyze_file(&path, Some(4), |progress| steps.push(progress), || true);
     let mut without_duration = 0;
-    let unknown = analyze_file(&path, None, |_| without_duration += 1);
+    let unknown = analyze_file(&path, None, |_| without_duration += 1, || true);
+    let skipped = analyze_file(&path, Some(4), |_| {}, || false);
     std::fs::remove_file(&path).unwrap();
 
-    assert!(profile.is_ok() && unknown.is_ok());
+    assert!(profile.unwrap().is_some() && unknown.unwrap().is_some());
+    assert!(skipped.unwrap().is_none());
     assert!((20..=50).contains(&steps.len()), "{steps:?}");
     assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(*steps.last().unwrap() > 0.95 && *steps.last().unwrap() <= 1.0);
