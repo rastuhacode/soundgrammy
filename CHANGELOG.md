@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.8.0](https://github.com/rastuhacode/soundgrammy/compare/v3.7.0...v3.8.0) (2026-12-13)
+
+
+### Features
+
+* avoid keychain prompts in desktop debug builds ([b320550](https://github.com/rastuhacode/soundgrammy/commit/b320550cad58b01956b618bc8817b8bd9a52b56a))
+* avoid keychain prompts in desktop debug builds ([67de011](https://github.com/rastuhacode/soundgrammy/commit/67de011d5e1796f65e589693fdb2d1d5c159f8c1))
+* choreograph the fullscreen artwork and color zones to each track ([9c9bf80](https://github.com/rastuhacode/soundgrammy/commit/9c9bf80f65be7a7fe322d54e8ae6f810d336aaaf))
+* match fullscreen visuals to each track and show their preparation ([e9b7178](https://github.com/rastuhacode/soundgrammy/commit/e9b7178e403828cf0a6c1a740631ccf6e652d780))
+* prevent desktop sleep during playback ([7d31474](https://github.com/rastuhacode/soundgrammy/commit/7d3147447c5cbf8068e30f0b3948363577e0ecb0))
+* prevent desktop sleep during playback ([ef08f87](https://github.com/rastuhacode/soundgrammy/commit/ef08f879019fc3bc54e30472b3c8e16ffd995616))
+* switch visuals in the fullscreen player and show their preparation ([35df59a](https://github.com/rastuhacode/soundgrammy/commit/35df59a153ea5e40d799cc8b2cec609d8931a9ff))
+
+
+### Bug Fixes
+
+* allow display and system sleep while fullscreen playback is paused ([2e170b1](https://github.com/rastuhacode/soundgrammy/commit/2e170b1e35ee959db578cae46d1ac49c9fdb1c3b))
+* keep fullscreen visuals aligned, steady, and quick to prepare ([2f61695](https://github.com/rastuhacode/soundgrammy/commit/2f61695895ee195180480283b9cf064df5daf78f))
+* keep playback sleep prevention after wake hold failures ([1ab6578](https://github.com/rastuhacode/soundgrammy/commit/1ab657852e6ca61e139d000b017dfc2b3dfdc14d))
+* preserve keychain for production debug runs ([c9f871e](https://github.com/rastuhacode/soundgrammy/commit/c9f871ec6280c1c6f6bb108e4658e8a27c253ef2))
+* use the development credential store without an OS keychain ([0c760eb](https://github.com/rastuhacode/soundgrammy/commit/0c760eba29534d9b23dedf6dcd18f586d72078ae))
+
 ## [3.7.0](https://github.com/rastuhacode/soundgrammy/compare/v3.6.0...v3.7.0) (2026-11-25)
 
 
